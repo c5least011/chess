@@ -27,6 +27,7 @@ import android.widget.ViewFlipper
 import androidx.core.app.NotificationCompat
 import com.chesslens.overlay.chess.GameTracker
 import com.chesslens.overlay.engine.CommentaryGenerator
+import com.chesslens.overlay.engine.MoveContext
 import com.chesslens.overlay.engine.EngineConfig
 import com.chesslens.overlay.engine.StockfishEngine
 import com.chesslens.overlay.model.AnalysisResult
@@ -72,6 +73,9 @@ class OverlayService : Service() {
     @Volatile private var lastAnalysis: AnalysisResult? = null
     @Volatile private var prevBoardGrid: Array<CharArray>? = null
     @Volatile private var lastActualMoveToScreen: Pair<Int, Int>? = null
+    @Volatile private var lastMoveCtx: MoveContext = MoveContext()
+    @Volatile private var geminiApiKey: String = ""
+    @Volatile private var useAiCommentary: Boolean = false
 
     private var isExpanded = false
     private var activeTab = 0
@@ -88,6 +92,9 @@ class OverlayService : Service() {
         super.onCreate()
         startForeground(1, createNotification())
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val prefs = getSharedPreferences("chesslens_prefs", MODE_PRIVATE)
+        geminiApiKey = prefs.getString("gemini_api_key", "")?.trim().orEmpty()
+        useAiCommentary = geminiApiKey.isNotBlank()
 
         setupHighlightLayer()
         setupFloatingPanel()
@@ -417,9 +424,29 @@ class OverlayService : Service() {
                 lastAnalysis = null
                 prevBoardGrid = null
                 lastActualMoveToScreen = null
+                lastMoveCtx = MoveContext()
                 highlightView.clearHighlights()
                 coachChatText.text = "Đã reset ván."
                 statusTitle.text = "Đã reset lịch sử ván"
+            }
+        ))
+
+        root.addView(makeActionRow(
+            toggleChip("AI cmt", useAiCommentary, Color.rgb(103, 58, 183)) { b, on ->
+                geminiApiKey = getSharedPreferences("chesslens_prefs", MODE_PRIVATE)
+                    .getString("gemini_api_key", "")?.trim().orEmpty()
+                if (on && geminiApiKey.isBlank()) {
+                    useAiCommentary = false
+                    b.text = "AI cmt: NO KEY"
+                    setChipColor(b, Color.rgb(92, 60, 60))
+                } else {
+                    useAiCommentary = on
+                }
+            },
+            chipBtn("Reload Key", Color.rgb(52, 58, 72)) { b ->
+                geminiApiKey = getSharedPreferences("chesslens_prefs", MODE_PRIVATE)
+                    .getString("gemini_api_key", "")?.trim().orEmpty()
+                b.text = if (geminiApiKey.isNotBlank()) "Key: OK" else "Key: Trống"
             }
         ))
 
@@ -464,12 +491,13 @@ class OverlayService : Service() {
                 val curGrid = track.state.board
                 val oldGrid = prevBoardGrid
                 if (oldGrid != null && track.changed) {
-                    val destBoard = findActualMoveDestination(oldGrid, curGrid, track.state.turn)
-                    if (destBoard != null) {
-                        val (br, bc) = destBoard
+                    val moveInfo = extractMoveContext(oldGrid, curGrid, track.state.turn, track.state.toFen(mySide))
+                    if (moveInfo != null) {
+                        val (br, bc) = moveInfo.first
                         val sr = if (det.flipped) 7 - br else br
                         val sc = if (det.flipped) 7 - bc else bc
                         lastActualMoveToScreen = sc to sr
+                        lastMoveCtx = moveInfo.second
                     }
                 }
                 prevBoardGrid = Array(8) { r -> curGrid[r].clone() }
@@ -493,7 +521,15 @@ class OverlayService : Service() {
         val rect = lastRect ?: return
         updateQualityIcon(res.quality.drawableName)
         statusTitle.text = "${res.quality.label} (${"%.2f".format(res.evalCp / 100.0)})"
-        coachChatText.text = CommentaryGenerator.buildFromAnalysis(res)
+        val ctxSnapshot = lastMoveCtx.copy(fen = lastFenAnalyzed)
+        val localMsg = CommentaryGenerator.buildSmartLocal(res, ctxSnapshot)
+        coachChatText.text = localMsg
+        if (useAiCommentary && geminiApiKey.isNotBlank() && toggleCommentary) {
+            thread(isDaemon = true) {
+                val aiMsg = CommentaryGenerator.buildWithOptionalAi(res, ctxSnapshot, geminiApiKey)
+                mainHandler.post { coachChatText.text = aiMsg }
+            }
+        }
 
         highlightView.updateLayerState(
             bounds = rect,
@@ -535,34 +571,54 @@ class OverlayService : Service() {
      * by comparing the previous board state to the current board state.
      * Completely independent of engine suggestion arrows.
      */
-    private fun findActualMoveDestination(
+    private fun extractMoveContext(
         oldGrid: Array<CharArray>,
         newGrid: Array<CharArray>,
-        nextTurn: Char
-    ): Pair<Int, Int>? {
+        nextTurn: Char,
+        fen: String
+    ): Pair<Pair<Int, Int>, MoveContext>? {
         val movedSideIsWhite = (nextTurn == 'b')
         val appeared = mutableListOf<Pair<Int, Int>>()
-        val changed = mutableListOf<Pair<Int, Int>>()
+        val disappeared = mutableListOf<Pair<Int, Int>>()
         for (r in 0..7) {
             for (c in 0..7) {
                 val o = oldGrid[r][c]
                 val n = newGrid[r][c]
                 if (o != n) {
-                    changed.add(r to c)
-                    if (n != '.') {
-                        val isWhitePiece = n in 'A'..'Z'
-                        if (isWhitePiece == movedSideIsWhite) {
-                            appeared.add(r to c)
-                        }
-                    }
+                    if (n != '.' && (n in 'A'..'Z') == movedSideIsWhite) appeared.add(r to c)
+                    if (o != '.' && (o in 'A'..'Z') == movedSideIsWhite) disappeared.add(r to c)
                 }
             }
         }
-        // Prefer king destination on castling
-        val kingSq = appeared.firstOrNull { (r, c) ->
+        val isCastle = appeared.size >= 2 && appeared.any { (r, c) ->
             newGrid[r][c] == if (movedSideIsWhite) 'K' else 'k'
         }
-        return kingSq ?: appeared.firstOrNull() ?: changed.firstOrNull { (r, c) -> newGrid[r][c] != '.' }
+        val dest = appeared.firstOrNull { (r, c) ->
+            newGrid[r][c] == if (movedSideIsWhite) 'K' else 'k'
+        } ?: appeared.firstOrNull() ?: return null
+        val src = disappeared.firstOrNull { (r, c) ->
+            oldGrid[r][c] == if (movedSideIsWhite) 'K' else 'k'
+        } ?: disappeared.firstOrNull()
+
+        val movedPiece = newGrid[dest.first][dest.second]
+        val capturedPiece = oldGrid[dest.first][dest.second]
+        val uci = if (src != null) {
+            "${'a' + src.second}${'8' - src.first}${'a' + dest.second}${'8' - dest.first}"
+        } else ""
+        val isPromo = src != null &&
+            oldGrid[src.first][src.second].lowercaseChar() == 'p' &&
+            (dest.first == 0 || dest.first == 7)
+        val isCenter = dest.first in 3..4 && dest.second in 2..5
+
+        return dest to MoveContext(
+            lastMoveUci = uci,
+            movedPiece = movedPiece,
+            capturedPiece = capturedPiece,
+            isCastle = isCastle,
+            isPromotion = isPromo,
+            isCenterMove = isCenter,
+            fen = fen
+        )
     }
 
     private fun switchTab(index: Int) {

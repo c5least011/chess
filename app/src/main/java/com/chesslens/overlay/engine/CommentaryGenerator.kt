@@ -2,30 +2,147 @@ package com.chesslens.overlay.engine
 
 import com.chesslens.overlay.model.AnalysisResult
 import com.chesslens.overlay.model.MoveQuality
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+
+data class MoveContext(
+    val lastMoveUci: String = "",
+    val movedPiece: Char = '.',
+    val capturedPiece: Char = '.',
+    val isCastle: Boolean = false,
+    val isPromotion: Boolean = false,
+    val isCenterMove: Boolean = false,
+    val fen: String = ""
+)
 
 object CommentaryGenerator {
-    fun buildFromAnalysis(res: AnalysisResult): String {
-        val scoreStr = when {
-            res.mateIn != null && res.mateIn > 0 -> "Chiếu hết sau ${res.mateIn} nước!"
-            res.mateIn != null && res.mateIn < 0 -> "Cẩn thận chiếu hết sau ${-res.mateIn} nước!"
-            res.evalCp >= 300 -> "Ưu thế thắng lớn (+${"%.1f".format(res.evalCp / 100.0)})"
-            res.evalCp >= 100 -> "Đang nhỉnh hơn (+${"%.1f".format(res.evalCp / 100.0)})"
-            res.evalCp <= -300 -> "Đang thua đậm (${"%.1f".format(res.evalCp / 100.0)})"
-            res.evalCp <= -100 -> "Đang bất lợi (${"%.1f".format(res.evalCp / 100.0)})"
-            else -> "Thế cờ cân bằng (${"%.1f".format(res.evalCp / 100.0)})"
+
+    private fun pieceName(ch: Char): String = when (ch.lowercaseChar()) {
+        'p' -> "Tốt"
+        'n' -> "Mã"
+        'b' -> "Tượng"
+        'r' -> "Xe"
+        'q' -> "Hậu"
+        'k' -> "Vua"
+        else -> "quân"
+    }
+
+    fun buildSmartLocal(res: AnalysisResult, ctx: MoveContext): String {
+        val mv = ctx.lastMoveUci
+        val pName = pieceName(ctx.movedPiece)
+        val capName = if (ctx.capturedPiece != '.') pieceName(ctx.capturedPiece) else null
+        val dest = if (mv.length >= 4) mv.substring(2, 4) else ""
+        val threatNote = if (res.threatUci.length >= 4) " Đề phòng ${res.threatUci}." else ""
+        val betterNote = if (res.bestMoveUci.length >= 4 && res.bestMoveUci != mv) " Nên đi ${res.bestMoveUci}." else ""
+
+        // Mate cases first
+        if (res.mateIn != null) {
+            return if (res.mateIn > 0) {
+                "Sát cục! Chiếu hết sau ${res.mateIn} nước — tiếp tục với ${res.bestMoveUci}."
+            } else {
+                "Nguy kịch! Có thể bị chiếu hết sau ${-res.mateIn} nước.$betterNote"
+            }
         }
 
-        val hint = when (res.quality) {
-            MoveQuality.BRILLIANT -> "Đòn đánh xuất sắc!"
-            MoveQuality.GREAT -> "Nước đi rất chuẩn giữ nhịp."
-            MoveQuality.BEST -> "Tốt nhất theo Stockfish."
-            MoveQuality.GOOD -> "Nước đi ổn định."
-            MoveQuality.INTERESTING -> "Nước táo bạo, dễ gây áp lực tâm lí."
-            MoveQuality.INACCURACY -> "Hơi thiếu chính xác (${"%.1f".format(res.deltaCp / 100.0)})."
-            MoveQuality.MISTAKE -> "Sai lầm (${"%.1f".format(res.deltaCp / 100.0)})."
-            MoveQuality.MISS -> "Bỏ lỡ cơ hội chiến thuật."
-            MoveQuality.BLUNDER -> "Blunder nặng (${"%.1f".format(res.deltaCp / 100.0)})!"
+        // Special moves
+        if (ctx.isCastle) {
+            return "Nhập thành giữ Vua an toàn, kích hoạt Xe.$threatNote"
         }
-        return "${res.quality.symbol} $scoreStr — $hint"
+        if (ctx.isPromotion) {
+            return "Phong cấp tạo ưu thế áp đảo! (${"%.1f".format(res.evalCp / 100.0)})"
+        }
+
+        // Quality + tactical context
+        return when (res.quality) {
+            MoveQuality.BRILLIANT -> {
+                if (capName != null) "Đòn ${pName} ăn $capName quá đỉnh, mở toang thế trận!"
+                else "Nước $pName $dest xuất sắc, tạo sức ép quyết định!"
+            }
+            MoveQuality.GREAT -> {
+                if (capName != null) "Ăn $capName rất chuẩn, giữ trọn lợi thế."
+                else "Nước $pName $dest rất sắc, duy trì nhịp tấn công."
+            }
+            MoveQuality.BLUNDER -> {
+                val drop = "%.1f".format(res.deltaCp / 100.0)
+                if (capName != null) "Hớ nặng ($drop)! Ăn $capName nhưng hở đòn phản công.$threatNote"
+                else "Blunder $pName $dest ($drop)!$threatNote$betterNote"
+            }
+            MoveQuality.MISS -> {
+                "Bỏ lỡ cơ hội chiến thuật với $pName $dest.$betterNote"
+            }
+            MoveQuality.MISTAKE -> {
+                val drop = "%.1f".format(res.deltaCp / 100.0)
+                "Đi $pName $dest hơi sai ($drop).$threatNote$betterNote"
+            }
+            MoveQuality.INACCURACY -> {
+                if (ctx.isCenterMove) "Đẩy $pName ra $dest hơi sớm.$betterNote"
+                else "Nước $pName $dest chưa tối ưu.$betterNote"
+            }
+            MoveQuality.INTERESTING -> {
+                "Nước $pName $dest táo bạo, dễ gây áp lực tâm lí đối thủ.$threatNote"
+            }
+            MoveQuality.BEST, MoveQuality.GOOD -> when {
+                capName != null -> "Ăn $capName gọn gàng, kiểm soát tốt thế trận."
+                ctx.isCenterMove -> "Đẩy $pName kiểm soát trung tâm, mở đường phát triển quân."
+                ctx.movedPiece.lowercaseChar() in listOf('n', 'b') -> "Phát triển $pName lên $dest hợp lí, tăng kiểm soát ô."
+                mv.isNotBlank() -> "Nước $pName $dest chắc chắn, giữ nhịp ổn định.$threatNote"
+                else -> "Sẵn sàng phân tích — gợi ý đầu tiên: ${res.bestMoveUci}."
+            }
+        }
+    }
+
+    /**
+     * Optional AI short commentary via Gemini REST API (zero extra Gradle deps).
+     * Falls back cleanly to [buildSmartLocal] when apiKey is blank or network fails.
+     */
+    fun buildWithOptionalAi(res: AnalysisResult, ctx: MoveContext, apiKey: String): String {
+        val local = buildSmartLocal(res, ctx)
+        if (apiKey.isBlank()) return local
+        return try {
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$apiKey")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 3500
+                readTimeout = 4500
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+            val prompt = buildString {
+                append("Bình luận 1 câu tiếng Việt cực ngắn (<= 16 từ), tự nhiên như cao thủ cờ vua đang xem trực tiếp. ")
+                append("Không ghi số eval dài dòng. ")
+                append("FEN: ${ctx.fen}. ")
+                if (ctx.lastMoveUci.isNotBlank()) append("Vừa đi: ${ctx.lastMoveUci} (${res.quality.label}). ")
+                append("Gợi ý tốt nhất: ${res.bestMoveUci}. ")
+                if (res.threatUci.isNotBlank()) append("Đe doạ: ${res.threatUci}. ")
+                append("Điểm cp: ${res.evalCp}.")
+            }
+            val body = JSONObject().apply {
+                put("contents", JSONArray().put(
+                    JSONObject().put("parts", JSONArray().put(
+                        JSONObject().put("text", prompt)
+                    ))
+                ))
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
+                it.write(body.toString())
+            }
+            if (conn.responseCode in 200..299) {
+                val resp = conn.inputStream.bufferedReader().use { it.readText() }
+                val text = JSONObject(resp)
+                    .getJSONArray("candidates")
+                    .getJSONObject(0)
+                    .getJSONObject("content")
+                    .getJSONArray("parts")
+                    .getJSONObject(0)
+                    .getString("text")
+                    .trim()
+                if (text.isNotBlank()) text else local
+            } else local
+        } catch (_: Exception) {
+            local
+        }
     }
 }
