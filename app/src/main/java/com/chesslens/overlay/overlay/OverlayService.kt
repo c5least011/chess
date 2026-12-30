@@ -12,7 +12,9 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -23,23 +25,13 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.ViewFlipper
 import androidx.core.app.NotificationCompat
-import com.chesslens.overlay.chess.SimpleChessState
+import com.chesslens.overlay.chess.GameTracker
 import com.chesslens.overlay.engine.CommentaryGenerator
 import com.chesslens.overlay.engine.EngineConfig
-import com.chesslens.overlay.engine.EngineManager
+import com.chesslens.overlay.engine.StockfishEngine
 import com.chesslens.overlay.model.AnalysisResult
-import com.chesslens.overlay.model.DetectedBoard
-import com.chesslens.overlay.root.RootScreenCapture
-import com.chesslens.overlay.vision.BoardDetector
-import com.chesslens.overlay.vision.MoveDiffTracker
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
+import com.chesslens.overlay.vision.BoardRecognizer
+import kotlin.concurrent.thread
 import kotlin.math.abs
 
 class OverlayService : Service() {
@@ -57,32 +49,32 @@ class OverlayService : Service() {
     private lateinit var qualityIcon: ImageView
     private lateinit var statusTitle: TextView
     private lateinit var sideInfoView: TextView
-    private lateinit var engine: EngineManager
 
-    private val chessState = SimpleChessState()
-    private val moveDiffTracker = MoveDiffTracker()
-    private var lastAnalyzedFen: String = ""
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var recognizer: BoardRecognizer? = null
+    private var engine: StockfishEngine? = null
+    private val tracker = GameTracker()
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var observeJob: Job? = null
+    @Volatile private var running = true
+    @Volatile private var isObserving = true
+    @Volatile private var toggleAnalyzeBadge = true
+    @Volatile private var toggleSuggestion = true
+    @Volatile private var toggleThreat = true
+    @Volatile private var toggleCommentary = true
+    @Volatile private var showBoardBorder = false
+    @Volatile private var forceFlipped: Boolean? = null // null = auto
 
-    private var isObserving = true
-    private var toggleAnalyzeBadge = true
-    private var toggleSuggestion = true
-    private var toggleThreat = true
-    private var toggleCommentary = true
-    private var showBoardBorder = false
-    private var forceSideBottom: Boolean? = null
+    @Volatile private var config = EngineConfig()
+    @Volatile private var lastRect: RectF? = null
+    @Volatile private var lastSig: Long = 0L
+    @Volatile private var lastFenAnalyzed: String = ""
+    @Volatile private var lastFlipped: Boolean = false
+    @Volatile private var lastAnalysis: AnalysisResult? = null
 
     private var isExpanded = false
     private var activeTab = 0
-    private var config = EngineConfig()
-
-    private var lastBoard: DetectedBoard? = null
-    private var lastAnalysis: AnalysisResult? = null
-
     private val strengthSteps = listOf(5, 10, 15, 20)
-    private val timeStepsMs = listOf(500L, 1000L, 2500L, 5000L)
+    private val timeStepsMs = listOf(400, 800, 1500, 3000)
     private var strengthIdx = 3
     private var timeIdx = 1
 
@@ -94,12 +86,30 @@ class OverlayService : Service() {
         super.onCreate()
         startForeground(1, createNotification())
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        engine = EngineManager(this)
-        engine.startLocalStockfishIfPresent()
 
         setupHighlightLayer()
         setupFloatingPanel()
-        startObserveLoop()
+
+        // Initialize heavy ONNX + Stockfish on background thread so UI never freezes
+        thread(isDaemon = true) {
+            runCatching {
+                recognizer = BoardRecognizer(this)
+                engine = StockfishEngine(this) { res ->
+                    lastAnalysis = res
+                    mainHandler.post { renderAnalysis(res) }
+                }
+                mainHandler.post {
+                    statusTitle.text = "Sẵn sàng (ONNX + Stockfish)"
+                    coachChatText.text = "Mở bàn cờ để phân tích."
+                }
+                startWorkerLoop()
+            }.onFailure { err ->
+                mainHandler.post {
+                    statusTitle.text = "Lỗi khởi tạo: ${err.javaClass.simpleName}"
+                    coachChatText.text = err.message ?: "Kiểm tra model/libstockfish"
+                }
+            }
+        }
     }
 
     private fun setupHighlightLayer() {
@@ -120,19 +130,6 @@ class OverlayService : Service() {
             }
         }
         wm.addView(highlightView, params)
-    }
-
-    private fun getPanelExcludeRect(): RectF? {
-        if (!::panelRoot.isInitialized || panelRoot.width == 0 || panelRoot.height == 0) return null
-        val loc = IntArray(2)
-        panelRoot.getLocationOnScreen(loc)
-        val pad = dp(6).toFloat()
-        return RectF(
-            loc[0] - pad,
-            loc[1] - pad,
-            loc[0] + panelRoot.width + pad,
-            loc[1] + panelRoot.height + pad
-        )
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -189,7 +186,7 @@ class OverlayService : Service() {
             layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(8) }
         }
         coachChatText = TextView(this).apply {
-            text = "HLV: Sẵn sàng phân tích..."
+            text = "Đang tải ONNX + Stockfish..."
             textSize = 11f
             setTextColor(Color.WHITE)
             maxWidth = dp(220)
@@ -316,13 +313,13 @@ class OverlayService : Service() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         statusTitle = TextView(this).apply {
-            text = "Đang quan sát từ đầu trận"
+            text = "Đang khởi tạo..."
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
         }
         sideInfoView = TextView(this).apply {
-            text = "Phe: Tự động"
+            text = "ONNX YOLOv8 + Stockfish ARM64"
             textSize = 10.5f
             setTextColor(Color.rgb(175, 190, 210))
         }
@@ -357,7 +354,6 @@ class OverlayService : Service() {
         root.addView(makeActionRow(
             toggleChip("Quan sát", isObserving, Color.rgb(0, 168, 107)) { _, on ->
                 isObserving = on
-                if (on) startObserveLoop() else stopObserveLoop()
             },
             chipBtn("Xoá highlight", Color.rgb(92, 60, 60)) {
                 highlightView.clearHighlights()
@@ -376,7 +372,7 @@ class OverlayService : Service() {
                 strengthIdx = (strengthIdx + 1) % strengthSteps.size
                 config = config.copy(strengthLevel = strengthSteps[strengthIdx])
                 b.text = "Sức mạnh: ${config.strengthLevel}"
-                lastAnalyzedFen = ""
+                lastFenAnalyzed = ""
             },
             chipBtn("Time: ${config.maxThinkMs}ms", Color.rgb(52, 58, 72)) { b ->
                 timeIdx = (timeIdx + 1) % timeStepsMs.size
@@ -398,26 +394,27 @@ class OverlayService : Service() {
 
         root.addView(makeActionRow(
             chipBtn("Phe: Auto", Color.rgb(52, 58, 72)) { b ->
-                forceSideBottom = when (forceSideBottom) {
-                    null -> true
-                    true -> false
-                    false -> null
+                forceFlipped = when (forceFlipped) {
+                    null -> false
+                    false -> true
+                    true -> null
                 }
-                b.text = when (forceSideBottom) {
+                b.text = when (forceFlipped) {
                     null -> "Phe: Auto"
-                    true -> "Phe: Trắng"
-                    false -> "Phe: Đen"
+                    false -> "Phe: Trắng"
+                    true -> "Phe: Đen"
                 }
-                lastAnalyzedFen = ""
+                lastSig = 0L
+                lastFenAnalyzed = ""
             },
             chipBtn("Reset ván", Color.rgb(75, 58, 58)) {
-                chessState.reset()
-                moveDiffTracker.reset()
-                engine.resetEvalHistory()
+                tracker.reset()
+                engine?.resetEvalHistory()
+                lastSig = 0L
+                lastFenAnalyzed = ""
                 lastAnalysis = null
-                lastAnalyzedFen = ""
                 highlightView.clearHighlights()
-                coachChatText.text = "HLV: Đã reset về khai cuộc."
+                coachChatText.text = "Đã reset ván."
                 statusTitle.text = "Đã reset lịch sử ván"
             }
         ))
@@ -425,21 +422,64 @@ class OverlayService : Service() {
         return root
     }
 
-    private fun refreshOverlayFlags() {
-        val board = lastBoard
-        val res = lastAnalysis
-        if (board == null || res == null) {
-            highlightView.setVisibilityFlags(toggleAnalyzeBadge, toggleSuggestion, toggleThreat)
-            return
+    private fun startWorkerLoop() {
+        while (running) {
+            if (!isObserving) {
+                Thread.sleep(300)
+                continue
+            }
+            val rec = recognizer ?: run { Thread.sleep(300); continue }
+            val bmp = rec.captureScreen()
+            if (bmp == null) {
+                Thread.sleep(500)
+                continue
+            }
+
+            // Skip ONNX when board region signature hasn't changed
+            val prevRect = lastRect
+            if (prevRect != null && !prevRect.isEmpty) {
+                val sig = rec.boardSignature(bmp, prevRect)
+                if (sig != 0L && sig == lastSig) {
+                    bmp.recycle()
+                    Thread.sleep(280)
+                    continue
+                }
+            }
+
+            val det = rec.detect(bmp, forceFlipped)
+            if (det != null) {
+                lastRect = det.boardRect
+                lastFlipped = det.flipped
+                lastSig = rec.boardSignature(bmp, det.boardRect)
+                val mySide = if (det.flipped) 'b' else 'w'
+                val track = tracker.update(det.board, det.conf, mySide)
+                val fen = track.state.toFen(mySide)
+                if (fen != lastFenAnalyzed) {
+                    lastFenAnalyzed = fen
+                    val sideLabel = if (det.flipped) "Đen" else "Trắng"
+                    mainHandler.post {
+                        sideInfoView.text = "Phe: $sideLabel • Track: ${track.mode} • ${det.pieceCount} quân"
+                    }
+                    engine?.analyze(fen, config, det.flipped)
+                }
+            }
+            bmp.recycle()
+            Thread.sleep(300)
         }
+    }
+
+    private fun renderAnalysis(res: AnalysisResult) {
+        val rect = lastRect ?: return
+        updateQualityIcon(res.quality.drawableName)
+        statusTitle.text = "${res.quality.label} (${"%.2f".format(res.evalCp / 100.0)})"
+        coachChatText.text = CommentaryGenerator.buildFromAnalysis(res)
+
         highlightView.updateLayerState(
-            bounds = board.bounds,
-            cols = board.type.cols,
-            rows = board.type.rows,
+            bounds = rect,
             best = res.bestArrow,
             psych = if (config.humanPsychMode) res.psychArrow else null,
             threat = res.threatArrow,
-            badgeSq = chessState.lastToScreenSquare ?: res.badgeSquare,
+            badgeSq = res.badgeSquare,
             quality = res.quality,
             showBadge = toggleAnalyzeBadge,
             showSuggestion = toggleSuggestion,
@@ -448,83 +488,25 @@ class OverlayService : Service() {
         )
     }
 
-    private fun startObserveLoop() {
-        observeJob?.cancel()
-        observeJob = scope.launch(Dispatchers.Default) {
-            while (isActive && isObserving) {
-                val frame = RootScreenCapture.captureFrame()
-                if (frame == null) {
-                    launch(Dispatchers.Main) {
-                        statusTitle.text = "Chưa chụp được Root"
-                        coachChatText.text = "HLV: Kiểm tra quyền Root cho app."
-                    }
-                    delay(1200L)
-                    continue
-                }
-
-                val exclude = getPanelExcludeRect()
-                val board = BoardDetector.detect(frame, forceSideBottom = forceSideBottom, excludeRect = exclude)
-
-                if (!moveDiffTracker.isAnchored()) {
-                    moveDiffTracker.anchor(frame, board.bounds)
-                    chessState.reset()
-                    lastAnalyzedFen = ""
-                } else {
-                    val changed = moveDiffTracker.detectChange(frame, board.bounds, exclude)
-                    if (changed != null) {
-                        chessState.applyScreenDiff(changed, board.whiteAtBottom)
-                    }
-                }
-                frame.recycle()
-
-                val liveFen = chessState.toFen()
-                lastBoard = board
-
-                if (liveFen != lastAnalyzedFen) {
-                    val res = engine.analyze(liveFen, config, board.whiteAtBottom)
-                    lastAnalysis = res
-                    lastAnalyzedFen = liveFen
-
-                    launch(Dispatchers.Main) {
-                        val sideLabel = if (board.whiteAtBottom) "Trắng" else "Đen"
-                        val lastMv = if (chessState.lastMoveUci.isNotBlank()) " • Đi: ${chessState.lastMoveUci}" else ""
-                        val srcLabel = if (res.source.isNotBlank()) " • ${res.source}" else ""
-                        sideInfoView.text = "Phe: $sideLabel$lastMv$srcLabel"
-                        updateQualityIcon(res.quality.drawableName)
-
-                        if (res.bestMoveUci.isNotBlank()) {
-                            statusTitle.text = "${res.quality.label} (${"%.2f".format(res.evalCp / 100.0)})"
-                            coachChatText.text = "HLV: ${CommentaryGenerator.buildFromAnalysis(res)}"
-                        } else {
-                            statusTitle.text = "Không lấy được gợi ý"
-                            coachChatText.text = "HLV: ${res.errorMsg.ifBlank { "Lỗi kết nối engine" }}"
-                        }
-
-                        highlightView.updateLayerState(
-                            bounds = board.bounds,
-                            cols = board.type.cols,
-                            rows = board.type.rows,
-                            best = res.bestArrow,
-                            psych = if (config.humanPsychMode) res.psychArrow else null,
-                            threat = res.threatArrow,
-                            badgeSq = chessState.lastToScreenSquare ?: res.badgeSquare,
-                            quality = res.quality,
-                            showBadge = toggleAnalyzeBadge,
-                            showSuggestion = toggleSuggestion,
-                            showThreat = toggleThreat,
-                            drawBoardBorder = showBoardBorder
-                        )
-                    }
-                }
-
-                delay(380L)
-            }
+    private fun refreshOverlayFlags() {
+        val rect = lastRect
+        val res = lastAnalysis
+        if (rect == null || res == null) {
+            highlightView.setVisibilityFlags(toggleAnalyzeBadge, toggleSuggestion, toggleThreat)
+            return
         }
-    }
-
-    private fun stopObserveLoop() {
-        observeJob?.cancel()
-        observeJob = null
+        highlightView.updateLayerState(
+            bounds = rect,
+            best = res.bestArrow,
+            psych = if (config.humanPsychMode) res.psychArrow else null,
+            threat = res.threatArrow,
+            badgeSq = res.badgeSquare,
+            quality = res.quality,
+            showBadge = toggleAnalyzeBadge,
+            showSuggestion = toggleSuggestion,
+            showThreat = toggleThreat,
+            drawBoardBorder = showBoardBorder
+        )
     }
 
     private fun switchTab(index: Int) {
@@ -622,16 +604,16 @@ class OverlayService : Service() {
             NotificationChannel(chId, "ChessLens Overlay", NotificationManager.IMPORTANCE_LOW)
         )
         return NotificationCompat.Builder(this, chId)
-            .setContentTitle("ChessLens HLV đang chạy")
-            .setContentText("Quan sát và phân tích bàn cờ thời gian thực")
+            .setContentTitle("ChessLens đang chạy")
+            .setContentText("ONNX YOLOv8 + Stockfish ARM64")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .build()
     }
 
     override fun onDestroy() {
-        stopObserveLoop()
-        scope.cancel()
-        engine.release()
+        running = false
+        recognizer?.close()
+        engine?.close()
         if (::highlightView.isInitialized) wm.removeView(highlightView)
         if (::panelRoot.isInitialized) wm.removeView(panelRoot)
         super.onDestroy()

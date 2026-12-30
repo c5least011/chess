@@ -1,14 +1,6 @@
 package com.chesslens.overlay.model
 
 import android.graphics.Color
-import android.graphics.RectF
-
-enum class BoardType(val cols: Int, val rows: Int, val label: String) {
-    CHESS_8X8(8, 8, "Cờ vua (8x8)"),
-    XIANGQI_9X10(9, 10, "Cờ tướng (9x10)"),
-    GO_19X19(19, 19, "Cờ vây (19x19)"),
-    UNKNOWN(8, 8, "Tự động")
-}
 
 enum class MoveQuality(
     val label: String,
@@ -26,14 +18,6 @@ enum class MoveQuality(
     MISS("Bỏ lỡ (×)", "×", "eval_miss", Color.rgb(238, 107, 94)),
     BLUNDER("Nước đi tệ (??)", "??", "eval_blunder", Color.rgb(202, 52, 49))
 }
-
-data class DetectedBoard(
-    val type: BoardType,
-    val bounds: RectF,
-    val isLandscape: Boolean,
-    val fen: String,
-    val whiteAtBottom: Boolean
-)
 
 data class MoveArrow(
     val fromFile: Int,
@@ -57,12 +41,9 @@ data class AnalysisResult(
     val prevEvalCp: Int? = null,
     val deltaCp: Int = 0,
     val mateIn: Int? = null,
-    val quality: MoveQuality = MoveQuality.GOOD,
-    val pvLines: List<String> = emptyList(),
+    val quality: MoveQuality = MoveQuality.BEST,
     val bestArrow: MoveArrow? = null,
     val threatArrow: MoveArrow? = null,
     val psychArrow: MoveArrow? = null,
-    val badgeSquare: Pair<Int, Int>? = null,
-    val source: String = "",
-    val errorMsg: String = ""
+    val badgeSquare: Pair<Int, Int>? = null
 )

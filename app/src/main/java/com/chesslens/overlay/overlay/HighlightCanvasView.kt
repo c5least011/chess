@@ -19,8 +19,6 @@ import kotlin.math.sin
 class HighlightCanvasView(context: Context) : View(context) {
 
     private var boardBounds: RectF? = null
-    private var cols: Int = 8
-    private var rows: Int = 8
     private var bestArrow: MoveArrow? = null
     private var threatArrow: MoveArrow? = null
     private var psychArrow: MoveArrow? = null
@@ -37,7 +35,7 @@ class HighlightCanvasView(context: Context) : View(context) {
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 3f
-        color = Color.argb(110, 0, 230, 118)
+        color = Color.argb(120, 0, 230, 118)
     }
 
     private val bestPaint = arrowPaint(Color.argb(230, 0, 210, 90), dashed = false)
@@ -57,7 +55,7 @@ class HighlightCanvasView(context: Context) : View(context) {
         style = Paint.Style.FILL
     }
 
-    private fun strokePaint(baseColor: Int, alpha: Int, width: Float = 4f) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private fun strokePaint(baseColor: Int, alpha: Int, width: Float = 3.5f) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(alpha, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor))
         style = Paint.Style.STROKE
         strokeWidth = width
@@ -73,8 +71,6 @@ class HighlightCanvasView(context: Context) : View(context) {
 
     fun updateLayerState(
         bounds: RectF?,
-        cols: Int,
-        rows: Int,
         best: MoveArrow?,
         psych: MoveArrow?,
         threat: MoveArrow?,
@@ -86,8 +82,6 @@ class HighlightCanvasView(context: Context) : View(context) {
         drawBoardBorder: Boolean = false
     ) {
         boardBounds = bounds
-        this.cols = cols
-        this.rows = rows
         bestArrow = best
         psychArrow = psych
         threatArrow = threat
@@ -125,20 +119,17 @@ class HighlightCanvasView(context: Context) : View(context) {
 
     private fun tintSquare(canvas: Canvas, sqRect: RectF, color: Int, fillAlpha: Int, borderAlpha: Int) {
         canvas.drawRect(sqRect, fillPaint(color, fillAlpha))
-        canvas.drawRect(sqRect, strokePaint(color, borderAlpha, 3.5f))
+        canvas.drawRect(sqRect, strokePaint(color, borderAlpha))
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val rect = boardBounds ?: return
-        if (showBorder) {
-            canvas.drawRect(rect, borderPaint)
-        }
+        if (showBorder) canvas.drawRect(rect, borderPaint)
 
-        val cellW = rect.width() / cols
-        val cellH = rect.height() / rows
+        val cellW = rect.width() / 8f
+        val cellH = rect.height() / 8f
 
-        // 1. Highlight squares under Suggestion / Threat arrows
         if (flagShowSuggestion) {
             bestArrow?.let {
                 val c = Color.rgb(0, 210, 90)
@@ -150,25 +141,20 @@ class HighlightCanvasView(context: Context) : View(context) {
                 tintSquare(canvas, squareRect(rect, cellW, cellH, it.toFile, it.toRank), c, 60, 170)
             }
         }
-
         if (flagShowThreat) {
             threatArrow?.let {
                 val c = Color.rgb(255, 45, 85)
                 tintSquare(canvas, squareRect(rect, cellW, cellH, it.toFile, it.toRank), c, 70, 190)
             }
         }
-
-        // 2. Highlight evaluated square with its MoveQuality color
         if (flagShowBadge) {
             val sq = badgeSquare
             val q = badgeQuality
             if (sq != null && q != null) {
-                val sqRect = squareRect(rect, cellW, cellH, sq.first, sq.second)
-                tintSquare(canvas, sqRect, q.colorInt, 95, 230)
+                tintSquare(canvas, squareRect(rect, cellW, cellH, sq.first, sq.second), q.colorInt, 90, 225)
             }
         }
 
-        // 3. Draw arrows above square fills
         if (flagShowSuggestion) {
             bestArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, bestPaint) }
             psychArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, psychPaint) }
@@ -177,7 +163,6 @@ class HighlightCanvasView(context: Context) : View(context) {
             threatArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, threatPaint) }
         }
 
-        // 4. Draw MoveQuality icon badge at the top-right edge of the square
         if (flagShowBadge) {
             val sq = badgeSquare
             val q = badgeQuality
@@ -187,8 +172,7 @@ class HighlightCanvasView(context: Context) : View(context) {
                     val badgeSize = (cellW * 0.44f).coerceIn(28f, 68f)
                     val bx = rect.left + (sq.first + 1f) * cellW - badgeSize * 0.85f
                     val by = rect.top + sq.second * cellH - badgeSize * 0.15f
-                    val dst = RectF(bx, by, bx + badgeSize, by + badgeSize)
-                    canvas.drawBitmap(bmp, null, dst, null)
+                    canvas.drawBitmap(bmp, null, RectF(bx, by, bx + badgeSize, by + badgeSize), null)
                 }
             }
         }

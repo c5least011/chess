@@ -10,21 +10,26 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.chesslens.overlay.overlay.OverlayService
-import com.chesslens.overlay.root.RootScreenCapture
 
 class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val hasRoot = try {
+            Runtime.getRuntime().exec(arrayOf("su", "-c", "id")).waitFor() == 0
+        } catch (_: Exception) {
+            false
+        }
+
         val status = TextView(this).apply {
-            text = "Root: ${if (RootScreenCapture.hasRoot()) "OK" else "CHƯA CÓ"}"
-            textSize = 16f
+            text = "Root: ${if (hasRoot) "OK" else "CHƯA CÓ"}\nEngine: Stockfish ARM64 + ONNX YOLOv8"
+            textSize = 15f
             setPadding(48, 64, 48, 24)
         }
 
         val btnStart = Button(this).apply {
-            text = "Bật Panel Phân Tích"
+            text = "Bật ChessLens"
             setOnClickListener {
                 if (!Settings.canDrawOverlays(this@MainActivity)) {
                     val intent = Intent(
