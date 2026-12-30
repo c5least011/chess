@@ -1,0 +1,627 @@
+package com.chesslens.overlay.overlay
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.ViewFlipper
+import androidx.core.app.NotificationCompat
+import com.chesslens.overlay.chess.GameTracker
+import com.chesslens.overlay.engine.CommentaryGenerator
+import com.chesslens.overlay.engine.EngineConfig
+import com.chesslens.overlay.engine.StockfishEngine
+import com.chesslens.overlay.model.AnalysisResult
+import com.chesslens.overlay.vision.BoardRecognizer
+import kotlin.concurrent.thread
+import kotlin.math.abs
+
+class OverlayService : Service() {
+
+    private lateinit var wm: WindowManager
+    private lateinit var highlightView: HighlightCanvasView
+    private lateinit var panelRoot: LinearLayout
+    private lateinit var cardContainer: LinearLayout
+    private lateinit var coachChatBox: LinearLayout
+    private lateinit var coachChatText: TextView
+    private lateinit var coachIcon: ImageView
+    private lateinit var tabFlipper: ViewFlipper
+    private lateinit var tabGeneralBtn: TextView
+    private lateinit var tabSettingBtn: TextView
+    private lateinit var qualityIcon: ImageView
+    private lateinit var statusTitle: TextView
+    private lateinit var sideInfoView: TextView
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var recognizer: BoardRecognizer? = null
+    private var engine: StockfishEngine? = null
+    private val tracker = GameTracker()
+
+    @Volatile private var running = true
+    @Volatile private var isObserving = true
+    @Volatile private var toggleAnalyzeBadge = true
+    @Volatile private var toggleSuggestion = true
+    @Volatile private var toggleThreat = true
+    @Volatile private var toggleCommentary = true
+    @Volatile private var showBoardBorder = false
+    @Volatile private var forceFlipped: Boolean? = null // null = auto
+
+    @Volatile private var config = EngineConfig()
+    @Volatile private var lastRect: RectF? = null
+    @Volatile private var lastSig: Long = 0L
+    @Volatile private var lastFenAnalyzed: String = ""
+    @Volatile private var lastFlipped: Boolean = false
+    @Volatile private var lastAnalysis: AnalysisResult? = null
+
+    private var isExpanded = false
+    private var activeTab = 0
+    private val strengthSteps = listOf(5, 10, 15, 20)
+    private val timeStepsMs = listOf(400, 800, 1500, 3000)
+    private var strengthIdx = 3
+    private var timeIdx = 1
+
+    private fun dp(value: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics
+    ).toInt()
+
+    override fun onCreate() {
+        super.onCreate()
+        startForeground(1, createNotification())
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+
+        setupHighlightLayer()
+        setupFloatingPanel()
+
+        // Initialize heavy ONNX + Stockfish on background thread so UI never freezes
+        thread(isDaemon = true) {
+            runCatching {
+                recognizer = BoardRecognizer(this)
+                engine = StockfishEngine(this) { res ->
+                    lastAnalysis = res
+                    mainHandler.post { renderAnalysis(res) }
+                }
+                mainHandler.post {
+                    statusTitle.text = "Sẵn sàng (ONNX + Stockfish)"
+                    coachChatText.text = "Mở bàn cờ để phân tích."
+                }
+                startWorkerLoop()
+            }.onFailure { err ->
+                mainHandler.post {
+                    statusTitle.text = "Lỗi khởi tạo: ${err.javaClass.simpleName}"
+                    coachChatText.text = err.message ?: "Kiểm tra model/libstockfish"
+                }
+            }
+        }
+    }
+
+    private fun setupHighlightLayer() {
+        highlightView = HighlightCanvasView(this)
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        wm.addView(highlightView, params)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupFloatingPanel() {
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(12)
+            y = dp(42)
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val bubble = TextView(this).apply {
+            text = "CL"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(235, 22, 24, 30))
+                setStroke(dp(2), Color.rgb(0, 230, 118))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+        }
+
+        coachChatBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = if (toggleCommentary) View.VISIBLE else View.GONE
+            setPadding(dp(10), dp(6), dp(12), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(8) }
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.argb(232, 20, 24, 32))
+                setStroke(dp(1), Color.argb(90, 0, 230, 118))
+            }
+        }
+        coachIcon = ImageView(this).apply {
+            val resId = resources.getIdentifier("eval_best", "drawable", packageName)
+            if (resId != 0) setImageResource(resId)
+            layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(8) }
+        }
+        coachChatText = TextView(this).apply {
+            text = "Đang tải ONNX + Stockfish..."
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            maxWidth = dp(220)
+            maxLines = 3
+        }
+        coachChatBox.addView(coachIcon)
+        coachChatBox.addView(coachChatText)
+
+        headerRow.addView(bubble)
+        headerRow.addView(coachChatBox)
+
+        cardContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12), dp(10), dp(12), dp(12))
+            layoutParams = LinearLayout.LayoutParams(dp(296), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            }
+            background = GradientDrawable().apply {
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.argb(240, 18, 20, 26))
+                setStroke(dp(1), Color.argb(90, 255, 255, 255))
+            }
+        }
+
+        val tabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.argb(200, 32, 36, 46))
+            }
+        }
+        tabGeneralBtn = makeTabPill("General", true) { switchTab(0) }
+        tabSettingBtn = makeTabPill("Setting", false) { switchTab(1) }
+        tabBar.addView(tabGeneralBtn, LinearLayout.LayoutParams(0, dp(30), 1f))
+        tabBar.addView(tabSettingBtn, LinearLayout.LayoutParams(0, dp(30), 1f))
+        cardContainer.addView(tabBar)
+
+        tabFlipper = ViewFlipper(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        tabFlipper.addView(buildGeneralTab())
+        tabFlipper.addView(buildSettingTab())
+
+        var swipeStartX = 0f
+        tabFlipper.setOnTouchListener { _, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> { swipeStartX = ev.x; false }
+                MotionEvent.ACTION_UP -> {
+                    val dx = ev.x - swipeStartX
+                    if (dx < -dp(40) && activeTab == 0) { switchTab(1); true }
+                    else if (dx > dp(40) && activeTab == 1) { switchTab(0); true }
+                    else false
+                }
+                else -> false
+            }
+        }
+        cardContainer.addView(tabFlipper)
+
+        panelRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(headerRow)
+            addView(cardContainer)
+        }
+
+        var startX = 0; var startY = 0
+        var touchX = 0f; var touchY = 0f
+        var moved = false
+
+        bubble.setOnTouchListener { _, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = params.x; startY = params.y
+                    touchX = ev.rawX; touchY = ev.rawY
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (ev.rawX - touchX).toInt()
+                    val dy = (ev.rawY - touchY).toInt()
+                    if (abs(dx) > dp(4) || abs(dy) > dp(4)) moved = true
+                    params.x = startX + dx
+                    params.y = startY + dy
+                    wm.updateViewLayout(panelRoot, params)
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        isExpanded = !isExpanded
+                        cardContainer.visibility = if (isExpanded) View.VISIBLE else View.GONE
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        wm.addView(panelRoot, params)
+    }
+
+    private fun buildGeneralTab(): LinearLayout {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.argb(180, 30, 34, 43))
+            }
+        }
+        qualityIcon = ImageView(this).apply {
+            val resId = resources.getIdentifier("eval_best", "drawable", packageName)
+            if (resId != 0) setImageResource(resId)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) }
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        statusTitle = TextView(this).apply {
+            text = "Đang khởi tạo..."
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        }
+        sideInfoView = TextView(this).apply {
+            text = "ONNX YOLOv8 + Stockfish ARM64"
+            textSize = 10.5f
+            setTextColor(Color.rgb(175, 190, 210))
+        }
+        textCol.addView(statusTitle)
+        textCol.addView(sideInfoView)
+        statusRow.addView(qualityIcon)
+        statusRow.addView(textCol)
+        root.addView(statusRow)
+
+        root.addView(makeActionRow(
+            toggleChip("Analyze", toggleAnalyzeBadge, Color.rgb(0, 150, 136)) { _, on ->
+                toggleAnalyzeBadge = on
+                refreshOverlayFlags()
+            },
+            toggleChip("Bình luận", toggleCommentary, Color.rgb(86, 98, 246)) { _, on ->
+                toggleCommentary = on
+                coachChatBox.visibility = if (on) View.VISIBLE else View.GONE
+            }
+        ))
+
+        root.addView(makeActionRow(
+            toggleChip("Gợi ý", toggleSuggestion, Color.rgb(46, 160, 67)) { _, on ->
+                toggleSuggestion = on
+                refreshOverlayFlags()
+            },
+            toggleChip("Đe doạ", toggleThreat, Color.rgb(218, 54, 51)) { _, on ->
+                toggleThreat = on
+                refreshOverlayFlags()
+            }
+        ))
+
+        root.addView(makeActionRow(
+            toggleChip("Quan sát", isObserving, Color.rgb(0, 168, 107)) { _, on ->
+                isObserving = on
+            },
+            chipBtn("Xoá highlight", Color.rgb(92, 60, 60)) {
+                highlightView.clearHighlights()
+                statusTitle.text = "Đã xoá highlight"
+            }
+        ))
+
+        return root
+    }
+
+    private fun buildSettingTab(): LinearLayout {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        root.addView(makeActionRow(
+            chipBtn("Sức mạnh: ${config.strengthLevel}", Color.rgb(52, 58, 72)) { b ->
+                strengthIdx = (strengthIdx + 1) % strengthSteps.size
+                config = config.copy(strengthLevel = strengthSteps[strengthIdx])
+                b.text = "Sức mạnh: ${config.strengthLevel}"
+                lastFenAnalyzed = ""
+            },
+            chipBtn("Time: ${config.maxThinkMs}ms", Color.rgb(52, 58, 72)) { b ->
+                timeIdx = (timeIdx + 1) % timeStepsMs.size
+                config = config.copy(maxThinkMs = timeStepsMs[timeIdx])
+                b.text = "Time: ${config.maxThinkMs}ms"
+            }
+        ))
+
+        root.addView(makeActionRow(
+            toggleChip("Tâm lí", config.humanPsychMode, Color.rgb(180, 130, 30)) { _, on ->
+                config = config.copy(humanPsychMode = on)
+                refreshOverlayFlags()
+            },
+            toggleChip("Khung bàn", showBoardBorder, Color.rgb(0, 140, 120)) { _, on ->
+                showBoardBorder = on
+                refreshOverlayFlags()
+            }
+        ))
+
+        root.addView(makeActionRow(
+            chipBtn("Phe: Auto", Color.rgb(52, 58, 72)) { b ->
+                forceFlipped = when (forceFlipped) {
+                    null -> false
+                    false -> true
+                    true -> null
+                }
+                b.text = when (forceFlipped) {
+                    null -> "Phe: Auto"
+                    false -> "Phe: Trắng"
+                    true -> "Phe: Đen"
+                }
+                lastSig = 0L
+                lastFenAnalyzed = ""
+            },
+            chipBtn("Reset ván", Color.rgb(75, 58, 58)) {
+                tracker.reset()
+                engine?.resetEvalHistory()
+                lastSig = 0L
+                lastFenAnalyzed = ""
+                lastAnalysis = null
+                highlightView.clearHighlights()
+                coachChatText.text = "Đã reset ván."
+                statusTitle.text = "Đã reset lịch sử ván"
+            }
+        ))
+
+        return root
+    }
+
+    private fun startWorkerLoop() {
+        while (running) {
+            if (!isObserving) {
+                Thread.sleep(300)
+                continue
+            }
+            val rec = recognizer
+            if (rec == null) {
+                Thread.sleep(300)
+                continue
+            }
+            val bmp = rec.captureScreen()
+            if (bmp == null) {
+                Thread.sleep(500)
+                continue
+            }
+
+            // Skip ONNX when board region signature hasn't changed
+            val prevRect = lastRect
+            if (prevRect != null && !prevRect.isEmpty) {
+                val sig = rec.boardSignature(bmp, prevRect)
+                if (sig != 0L && sig == lastSig) {
+                    bmp.recycle()
+                    Thread.sleep(280)
+                    continue
+                }
+            }
+
+            val det = rec.detect(bmp, forceFlipped)
+            if (det != null) {
+                lastRect = det.boardRect
+                lastFlipped = det.flipped
+                lastSig = rec.boardSignature(bmp, det.boardRect)
+                val mySide = if (det.flipped) 'b' else 'w'
+                val track = tracker.update(det.board, det.conf, mySide)
+                val fen = track.state.toFen(mySide)
+                if (fen != lastFenAnalyzed) {
+                    lastFenAnalyzed = fen
+                    val sideLabel = if (det.flipped) "Đen" else "Trắng"
+                    mainHandler.post {
+                        sideInfoView.text = "Phe: $sideLabel • Track: ${track.mode} • ${det.pieceCount} quân"
+                    }
+                    engine?.analyze(fen, config, det.flipped)
+                }
+            }
+            bmp.recycle()
+            Thread.sleep(300)
+        }
+    }
+
+    private fun renderAnalysis(res: AnalysisResult) {
+        val rect = lastRect ?: return
+        updateQualityIcon(res.quality.drawableName)
+        statusTitle.text = "${res.quality.label} (${"%.2f".format(res.evalCp / 100.0)})"
+        coachChatText.text = CommentaryGenerator.buildFromAnalysis(res)
+
+        highlightView.updateLayerState(
+            bounds = rect,
+            best = res.bestArrow,
+            psych = if (config.humanPsychMode) res.psychArrow else null,
+            threat = res.threatArrow,
+            badgeSq = res.badgeSquare,
+            quality = res.quality,
+            showBadge = toggleAnalyzeBadge,
+            showSuggestion = toggleSuggestion,
+            showThreat = toggleThreat,
+            drawBoardBorder = showBoardBorder
+        )
+    }
+
+    private fun refreshOverlayFlags() {
+        val rect = lastRect
+        val res = lastAnalysis
+        if (rect == null || res == null) {
+            highlightView.setVisibilityFlags(toggleAnalyzeBadge, toggleSuggestion, toggleThreat)
+            return
+        }
+        highlightView.updateLayerState(
+            bounds = rect,
+            best = res.bestArrow,
+            psych = if (config.humanPsychMode) res.psychArrow else null,
+            threat = res.threatArrow,
+            badgeSq = res.badgeSquare,
+            quality = res.quality,
+            showBadge = toggleAnalyzeBadge,
+            showSuggestion = toggleSuggestion,
+            showThreat = toggleThreat,
+            drawBoardBorder = showBoardBorder
+        )
+    }
+
+    private fun switchTab(index: Int) {
+        activeTab = index
+        tabFlipper.displayedChild = index
+        updateTabStyle(tabGeneralBtn, index == 0)
+        updateTabStyle(tabSettingBtn, index == 1)
+    }
+
+    private fun makeTabPill(label: String, active: Boolean, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            updateTabStyle(this, active)
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun updateTabStyle(tv: TextView, active: Boolean) {
+        tv.setTextColor(if (active) Color.WHITE else Color.rgb(155, 162, 178))
+        tv.background = GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
+            setColor(if (active) Color.rgb(0, 150, 136) else Color.TRANSPARENT)
+        }
+    }
+
+    private fun makeActionRow(left: TextView, right: TextView): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+            addView(left, LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginEnd = dp(4) })
+            addView(right, LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginStart = dp(4) })
+        }
+    }
+
+    private fun toggleChip(
+        name: String,
+        initial: Boolean,
+        activeColor: Int,
+        onToggle: (TextView, Boolean) -> Unit
+    ): TextView {
+        var state = initial
+        return TextView(this).apply {
+            text = if (state) "$name: BẬT" else "$name: TẮT"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setChipColor(this, if (state) activeColor else Color.rgb(55, 60, 72))
+            setOnClickListener {
+                state = !state
+                text = if (state) "$name: BẬT" else "$name: TẮT"
+                setChipColor(this, if (state) activeColor else Color.rgb(55, 60, 72))
+                onToggle(this, state)
+            }
+        }
+    }
+
+    private fun chipBtn(label: String, bgColor: Int, onClick: (TextView) -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setChipColor(this, bgColor)
+            setOnClickListener { onClick(this) }
+        }
+    }
+
+    private fun setChipColor(tv: TextView, color: Int) {
+        tv.background = GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
+            setColor(color)
+        }
+    }
+
+    private fun updateQualityIcon(drawableName: String) {
+        val resId = resources.getIdentifier(drawableName, "drawable", packageName)
+        if (resId != 0) {
+            qualityIcon.setImageResource(resId)
+            coachIcon.setImageResource(resId)
+        }
+    }
+
+    private fun createNotification(): Notification {
+        val chId = "chesslens_overlay"
+        val mgr = getSystemService(NotificationManager::class.java)
+        mgr.createNotificationChannel(
+            NotificationChannel(chId, "ChessLens Overlay", NotificationManager.IMPORTANCE_LOW)
+        )
+        return NotificationCompat.Builder(this, chId)
+            .setContentTitle("ChessLens đang chạy")
+            .setContentText("ONNX YOLOv8 + Stockfish ARM64")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .build()
+    }
+
+    override fun onDestroy() {
+        running = false
+        recognizer?.close()
+        engine?.close()
+        if (::highlightView.isInitialized) wm.removeView(highlightView)
+        if (::panelRoot.isInitialized) wm.removeView(panelRoot)
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
