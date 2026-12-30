@@ -35,7 +35,10 @@ object CommentaryGenerator {
         val pName = pieceName(ctx.movedPiece)
         val capName = if (ctx.capturedPiece != '.') pieceName(ctx.capturedPiece) else null
         val dest = if (mv.length >= 4) mv.substring(2, 4) else ""
-        val threatNote = if (res.threatUci.length >= 4) " Đề phòng ${res.threatUci}." else ""
+        val threatNote = buildString {
+            if (res.threatUci.length >= 4) append(" Đề phòng ${res.threatUci}.")
+            if (res.ourThreatUci.length >= 4) append(" Đòn tiếp: ${res.ourThreatUci}.")
+        }
         val betterNote = if (res.bestMoveUci.length >= 4 && res.bestMoveUci != mv) " Nên đi ${res.bestMoveUci}." else ""
 
         // Mate cases first
@@ -85,12 +88,15 @@ object CommentaryGenerator {
             MoveQuality.INTERESTING -> {
                 "Nước $pName $dest táo bạo, dễ gây áp lực tâm lí đối thủ.$threatNote"
             }
-            MoveQuality.BEST, MoveQuality.GOOD -> when {
-                capName != null -> "Ăn $capName gọn gàng, kiểm soát tốt thế trận."
-                ctx.isCenterMove -> "Đẩy $pName kiểm soát trung tâm, mở đường phát triển quân."
-                ctx.movedPiece.lowercaseChar() in listOf('n', 'b') -> "Phát triển $pName lên $dest hợp lí, tăng kiểm soát ô."
-                mv.isNotBlank() -> "Nước $pName $dest chắc chắn, giữ nhịp ổn định.$threatNote"
-                else -> "Sẵn sàng phân tích — gợi ý đầu tiên: ${res.bestMoveUci}."
+            MoveQuality.BEST, MoveQuality.GOOD -> {
+                val ev = "%+.1f".format(res.evalCp / 100.0)
+                when {
+                    capName != null -> "Ăn $capName gọn gàng ($ev), giữ thế chủ động.$threatNote"
+                    ctx.isCenterMove -> "Đẩy $pName chiếm trung tâm ($ev), mở đường cho Tượng/Hậu.$threatNote"
+                    ctx.movedPiece.lowercaseChar() in listOf('n', 'b') -> "Phát triển $pName lên $dest ($ev), tăng kiểm soát ô trung tâm.$threatNote"
+                    mv.isNotBlank() -> "Đi $pName $dest chắc chắn ($ev), cấu trúc ổn định.$threatNote"
+                    else -> "Khai cuộc sẵn sàng ($ev), gợi ý mở màn: ${res.bestMoveUci}."
+                }
             }
         }
     }
@@ -112,7 +118,7 @@ object CommentaryGenerator {
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             }
             val prompt = buildString {
-                append("Bình luận 1 câu tiếng Việt cực ngắn (<= 16 từ), tự nhiên như cao thủ cờ vua đang xem trực tiếp. ")
+                append("Bình luận 1-2 câu tiếng Việt súc tích (<= 28 từ), nêu rõ ý tưởng chiến thuật, lý do tốt/xấu và mối đe doạ chính. ")
                 append("Không ghi số eval dài dòng. ")
                 append("FEN: ${ctx.fen}. ")
                 if (ctx.lastMoveUci.isNotBlank()) append("Vừa đi: ${ctx.lastMoveUci} (${res.quality.label}). ")

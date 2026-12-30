@@ -23,6 +23,7 @@ class HighlightCanvasView(context: Context) : View(context) {
     private var boardBounds: RectF? = null
     private var bestArrow: MoveArrow? = null
     private var threatArrow: MoveArrow? = null
+    private var ourThreatArrow: MoveArrow? = null
     private var psychArrow: MoveArrow? = null
 
     // Persistent per-side badges: kept on screen until that side makes its NEXT move
@@ -45,6 +46,7 @@ class HighlightCanvasView(context: Context) : View(context) {
     private val bestPaint = arrowPaint(Color.argb(230, 0, 210, 90), dashed = false)
     private val threatPaint = arrowPaint(Color.argb(230, 255, 45, 85), dashed = false)
     private val psychPaint = arrowPaint(Color.argb(225, 255, 195, 0), dashed = true)
+    private val ourThreatPaint = arrowPaint(Color.argb(225, 0, 212, 255), dashed = true)
 
     private fun arrowPaint(color: Int, dashed: Boolean) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         this.color = color
@@ -78,6 +80,7 @@ class HighlightCanvasView(context: Context) : View(context) {
         best: MoveArrow?,
         psych: MoveArrow?,
         threat: MoveArrow?,
+        ourThreat: MoveArrow? = null,
         mySquareBadge: SquareBadge?,
         oppSquareBadge: SquareBadge?,
         showBadge: Boolean,
@@ -89,6 +92,7 @@ class HighlightCanvasView(context: Context) : View(context) {
         bestArrow = best
         psychArrow = psych
         threatArrow = threat
+        ourThreatArrow = ourThreat
         myBadge = mySquareBadge
         oppBadge = oppSquareBadge
         flagShowBadge = showBadge
@@ -108,6 +112,7 @@ class HighlightCanvasView(context: Context) : View(context) {
     fun clearHighlights() {
         bestArrow = null
         threatArrow = null
+        ourThreatArrow = null
         psychArrow = null
         myBadge = null
         oppBadge = null
@@ -160,6 +165,10 @@ class HighlightCanvasView(context: Context) : View(context) {
                 val c = Color.rgb(255, 45, 85)
                 tintSquare(canvas, squareRect(rect, cellW, cellH, it.toFile, it.toRank), c, 70, 190)
             }
+            ourThreatArrow?.let {
+                val c = Color.rgb(0, 212, 255)
+                tintSquare(canvas, squareRect(rect, cellW, cellH, it.toFile, it.toRank), c, 55, 175)
+            }
         }
 
         // 2. Persistent per-side Analyze square tints (both my move and opponent move stay visible!)
@@ -179,6 +188,7 @@ class HighlightCanvasView(context: Context) : View(context) {
         }
         if (flagShowThreat) {
             threatArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, threatPaint) }
+            ourThreatArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, ourThreatPaint) }
         }
 
         // 4. Persistent per-side icon badges on square corners

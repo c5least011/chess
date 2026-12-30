@@ -477,6 +477,7 @@ class OverlayService : Service() {
                 Thread.sleep(300)
                 continue
             }
+            engine?.checkWatchdogAndRestartIfNeeded()
             val rec = recognizer
             if (rec == null) {
                 Thread.sleep(300)
@@ -546,9 +547,9 @@ class OverlayService : Service() {
         val effectiveRes = res.copy(quality = effectiveQuality)
 
         val sq = lastActualMoveToScreen
-        if (sq != null) {
-            val badge = SquareBadge(sq, effectiveQuality)
-            if (lastMovedWasMine) mySquareBadge = badge else oppSquareBadge = badge
+        // Analyze badge strictly for OUR side's moves only
+        if (sq != null && lastMovedWasMine) {
+            mySquareBadge = SquareBadge(sq, effectiveQuality)
         }
 
         updateQualityIcon(effectiveQuality.drawableName)
@@ -577,6 +578,7 @@ class OverlayService : Service() {
             best = res.bestArrow,
             psych = if (config.humanPsychMode) res.psychArrow else null,
             threat = res.threatArrow,
+            ourThreat = res.ourThreatArrow,
             mySquareBadge = mySquareBadge,
             oppSquareBadge = oppSquareBadge,
             showBadge = toggleAnalyzeBadge && (mySquareBadge != null || oppSquareBadge != null),
@@ -598,6 +600,7 @@ class OverlayService : Service() {
             best = res.bestArrow,
             psych = if (config.humanPsychMode) res.psychArrow else null,
             threat = res.threatArrow,
+            ourThreat = res.ourThreatArrow,
             mySquareBadge = mySquareBadge,
             oppSquareBadge = oppSquareBadge,
             showBadge = toggleAnalyzeBadge && (mySquareBadge != null || oppSquareBadge != null),

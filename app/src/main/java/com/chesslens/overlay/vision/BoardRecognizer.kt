@@ -9,6 +9,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.FloatBuffer
 import java.util.Collections
+import java.util.concurrent.TimeUnit
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
@@ -70,12 +71,22 @@ class BoardRecognizer(context: Context) {
     }
 
     fun captureScreen(): Bitmap? {
-        return runCatching {
-            val p = ProcessBuilder("su", "-c", "screencap -p").start()
+        var p: Process? = null
+        return try {
+            p = ProcessBuilder("su", "-c", "screencap -p").start()
             val bmp = p.inputStream.use { BitmapFactory.decodeStream(it) }
-            p.waitFor()
-            bmp
-        }.getOrNull()
+            val finished = p.waitFor(3, TimeUnit.SECONDS)
+            if (!finished) {
+                p.destroyForcibly()
+                bmp?.recycle()
+                null
+            } else {
+                bmp
+            }
+        } catch (_: Exception) {
+            runCatching { p?.destroyForcibly() }
+            null
+        }
     }
 
     /** Fast coarse signature of the detected board region to skip ONNX when screen is static. */

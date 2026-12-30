@@ -13,25 +13,18 @@ import java.io.OutputStreamWriter
 import kotlin.concurrent.thread
 
 data class EngineConfig(
-    val strengthLevel: Int = 20,       // 0..20 Stockfish Skill Level
-    val maxThinkMs: Int = 1500,        // Stronger default think time
+    val strengthLevel: Int = 20,
+    val maxThinkMs: Int = 1500,
     val humanPsychMode: Boolean = true
 )
 
-/**
- * Local native Stockfish ARM64 engine (latest official release via GitHub Actions).
- * Uses auto-detected CPU threads (4..8), Hash 128MB, MultiPV=3.
- *
- * Move quality is computed from REAL centipawn loss (prevWhiteEval vs newWhiteEval
- * from the mover's perspective), preventing the BRILLIANT spam bug.
- */
 class StockfishEngine(
-    context: Context,
+    private val context: Context,
     private val onResult: (AnalysisResult) -> Unit
 ) {
-    private val process: Process
-    private val writer: BufferedWriter
-    private val reader: BufferedReader
+    private var process: Process? = null
+    private var writer: BufferedWriter? = null
+    private var reader: BufferedReader? = null
 
     private val lock = Any()
     private var pendingFen: String? = null
@@ -43,25 +36,34 @@ class StockfishEngine(
     private var activeFlipped: Boolean = false
     private var activeTurnIsWhite: Boolean = true
     private var activeMovedWasWhite: Boolean? = null
-
-    // Always normalized to WHITE's perspective (+ = White better, - = Black better)
+    private var searchStartMs: Long = 0L
     private var lastWhiteEvalCp: Int? = null
     private val pvMap = mutableMapOf<Int, Pair<Int, List<String>>>()
     private var activeMate: Int? = null
+    @Volatile private var closed = false
 
     private val rxPv = Regex("""\bmultipv (\d+)""")
     private val rxCp = Regex("""\bscore cp (-?\d+)""")
     private val rxMate = Regex("""\bscore mate (-?\d+)""")
 
     init {
+        spawnProcess()
+    }
+
+    @Synchronized
+    private fun spawnProcess() {
+        if (closed) return
+        runCatching { process?.destroyForcibly() }
         val bin = File(context.applicationInfo.nativeLibraryDir, "libstockfish.so")
-        process = ProcessBuilder(bin.absolutePath).redirectErrorStream(true).start()
-        writer = BufferedWriter(OutputStreamWriter(process.outputStream))
-        reader = BufferedReader(InputStreamReader(process.inputStream))
+        val proc = ProcessBuilder(bin.absolutePath).redirectErrorStream(true).start()
+        process = proc
+        writer = BufferedWriter(OutputStreamWriter(proc.outputStream))
+        reader = BufferedReader(InputStreamReader(proc.inputStream))
 
         thread(isDaemon = true) {
             runCatching {
-                reader.forEachLine { line ->
+                reader?.forEachLine { line ->
+                    if (closed) return@forEachLine
                     if (line == "readyok") {
                         val fenToRun: String?
                         val cfg: EngineConfig
@@ -74,6 +76,7 @@ class StockfishEngine(
                             movedW = pendingMovedWasWhite
                             pendingFen = null
                             activeSearch = (fenToRun != null)
+                            searchStartMs = if (fenToRun != null) System.currentTimeMillis() else 0L
                             activeConfig = cfg
                             activeFlipped = flp
                             activeMovedWasWhite = movedW
@@ -102,6 +105,7 @@ class StockfishEngine(
                         val res: AnalysisResult? = synchronized(lock) {
                             if (!activeSearch) return@synchronized null
                             activeSearch = false
+                            searchStartMs = 0L
                             val best = line.split(" ").getOrNull(1) ?: ""
                             if (best.length < 4 || best == "(none)") return@synchronized null
 
@@ -110,16 +114,15 @@ class StockfishEngine(
                             val rawEvalCp = pv1?.first ?: 0
                             val pvGap = if (pv2 != null) rawEvalCp - pv2.first else 0
                             val threat = pv1?.second?.getOrNull(1) ?: ""
+                            val ourThreat = pv1?.second?.getOrNull(2) ?: ""
                             val psych = if (activeConfig.humanPsychMode && pv2 != null && pvGap <= 35) {
                                 pv2.second.firstOrNull() ?: ""
                             } else ""
 
-                            // Convert to White's perspective to prevent sign-flip errors
                             val currWhiteCp = if (activeTurnIsWhite) rawEvalCp else -rawEvalCp
                             val prevWhiteCp = lastWhiteEvalCp
                             lastWhiteEvalCp = currWhiteCp
 
-                            // Compute real centipawn loss for the side that JUST moved
                             val movedW = activeMovedWasWhite
                             val deltaCpForMover = if (prevWhiteCp != null && movedW != null) {
                                 if (movedW) currWhiteCp - prevWhiteCp else prevWhiteCp - currWhiteCp
@@ -136,6 +139,7 @@ class StockfishEngine(
 
                             val bestArrow = parseUci(best, ArrowKind.BEST_MOVE, activeFlipped)
                             val threatArrow = parseUci(threat, ArrowKind.THREAT, activeFlipped)
+                            val ourThreatArrow = parseUci(ourThreat, ArrowKind.OUR_THREAT, activeFlipped)
                             val psychArrow = if (psych.isNotBlank() && psych != best) {
                                 parseUci(psych, ArrowKind.PSYCH_TRAP, activeFlipped)
                             } else null
@@ -143,6 +147,7 @@ class StockfishEngine(
                             AnalysisResult(
                                 bestMoveUci = best,
                                 threatUci = threat,
+                                ourThreatUci = ourThreat,
                                 psychMoveUci = psych,
                                 evalCp = rawEvalCp,
                                 prevEvalCp = prevWhiteCp,
@@ -151,6 +156,7 @@ class StockfishEngine(
                                 quality = quality,
                                 bestArrow = bestArrow,
                                 threatArrow = threatArrow,
+                                ourThreatArrow = ourThreatArrow,
                                 psychArrow = psychArrow,
                                 badgeSquare = null
                             )
@@ -160,6 +166,7 @@ class StockfishEngine(
                 }
             }
         }
+
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
         send("uci")
         send("setoption name Threads value $threads")
@@ -170,24 +177,54 @@ class StockfishEngine(
     }
 
     @Synchronized
-    fun send(cmd: String) {
-        runCatching {
-            writer.write(cmd)
-            writer.newLine()
-            writer.flush()
+    fun send(cmd: String): Boolean {
+        return try {
+            val w = writer ?: return false
+            w.write(cmd)
+            w.newLine()
+            w.flush()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Watchdog called from the service loop: if Stockfish died or stalled longer than
+     * maxThinkMs + 4000ms, restart it cleanly and re-issue pending FEN.
+     */
+    fun checkWatchdogAndRestartIfNeeded() {
+        val stalled = synchronized(lock) {
+            val procDead = process?.isAlive == false
+            val timedOut = activeSearch && searchStartMs > 0L &&
+                (System.currentTimeMillis() - searchStartMs) > (activeConfig.maxThinkMs + 4000L)
+            procDead || timedOut
+        }
+        if (stalled && !closed) {
+            synchronized(lock) {
+                activeSearch = false
+                searchStartMs = 0L
+            }
+            spawnProcess()
         }
     }
 
     fun analyze(fen: String, config: EngineConfig, flipped: Boolean, movedWasWhite: Boolean? = null) {
+        if (process?.isAlive != true) {
+            spawnProcess()
+        }
         synchronized(lock) {
             pendingFen = fen
             pendingConfig = config
             pendingFlipped = flipped
             pendingMovedWasWhite = movedWasWhite
             activeSearch = false
+            searchStartMs = 0L
         }
-        send("stop")
-        send("isready")
+        if (!send("stop") || !send("isready")) {
+            spawnProcess()
+            send("isready")
+        }
     }
 
     fun resetEvalHistory() {
@@ -196,12 +233,6 @@ class StockfishEngine(
         }
     }
 
-    /**
-     * Chess.com-style centipawn-loss classification:
-     * - BRILLIANT (!!) is genuinely rare: near-zero loss, huge gap over 2nd best, and strong winning position.
-     * - GREAT (!): near-zero loss and only good move in a sharp spot.
-     * - Never awards BRILLIANT just because the opponent blundered!
-     */
     private fun classifyMove(
         cpLoss: Int,
         pvGap: Int,
@@ -236,7 +267,8 @@ class StockfishEngine(
     }
 
     fun close() {
+        closed = true
         send("quit")
-        runCatching { process.destroy() }
+        runCatching { process?.destroyForcibly() }
     }
 }

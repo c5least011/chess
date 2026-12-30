@@ -31,12 +31,14 @@ data class MoveArrow(
 enum class ArrowKind {
     BEST_MOVE,
     THREAT,
-    PSYCH_TRAP
+    PSYCH_TRAP,
+    OUR_THREAT
 }
 
 data class AnalysisResult(
     val bestMoveUci: String = "",
     val threatUci: String = "",
+    val ourThreatUci: String = "",
     val psychMoveUci: String = "",
     val evalCp: Int = 0,
     val prevEvalCp: Int? = null,
@@ -45,6 +47,7 @@ data class AnalysisResult(
     val quality: MoveQuality = MoveQuality.BEST,
     val bestArrow: MoveArrow? = null,
     val threatArrow: MoveArrow? = null,
+    val ourThreatArrow: MoveArrow? = null,
     val psychArrow: MoveArrow? = null,
     val badgeSquare: Pair<Int, Int>? = null
 )
