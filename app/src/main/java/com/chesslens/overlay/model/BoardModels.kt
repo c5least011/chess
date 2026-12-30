@@ -9,6 +9,18 @@ enum class BoardType(val cols: Int, val rows: Int, val label: String) {
     UNKNOWN(8, 8, "Tự động")
 }
 
+enum class MoveQuality(val label: String, val symbol: String, val drawableName: String) {
+    BRILLIANT("Tuyệt vời (!!)", "!!", "eval_brilliant"),
+    GREAT("Rất hay (!)", "!", "eval_great"),
+    BEST("Tốt nhất (★)", "★", "eval_best"),
+    GOOD("Khá tốt", "👍", "eval_good"),
+    INTERESTING("Thú vị (!?)", "!?", "eval_interesting"),
+    INACCURACY("Chưa chuẩn (?!)", "?!", "eval_inaccuracy"),
+    MISTAKE("Sai lầm (?)", "?", "eval_mistake"),
+    MISS("Bỏ lỡ (×)", "×", "eval_miss"),
+    BLUNDER("Nước đi tệ (??)", "??", "eval_blunder")
+}
+
 data class DetectedBoard(
     val type: BoardType,
     val bounds: RectF,
@@ -36,8 +48,13 @@ data class AnalysisResult(
     val threatUci: String = "",
     val psychMoveUci: String = "",
     val evalCp: Int = 0,
+    val prevEvalCp: Int? = null,
+    val deltaCp: Int = 0,
     val mateIn: Int? = null,
+    val quality: MoveQuality = MoveQuality.GOOD,
     val pvLines: List<String> = emptyList(),
-    val commentary: String = "",
-    val arrows: List<MoveArrow> = emptyList()
+    val bestArrow: MoveArrow? = null,
+    val threatArrow: MoveArrow? = null,
+    val psychArrow: MoveArrow? = null,
+    val badgeSquare: Pair<Int, Int>? = null
 )

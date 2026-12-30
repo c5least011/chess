@@ -4,6 +4,7 @@ import android.content.Context
 import com.chesslens.overlay.model.AnalysisResult
 import com.chesslens.overlay.model.ArrowKind
 import com.chesslens.overlay.model.MoveArrow
+import com.chesslens.overlay.model.MoveQuality
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -22,7 +23,7 @@ data class EngineConfig(
     val strengthLevel: Int = 20,       // 0..20 Stockfish Skill Level
     val maxThinkMs: Long = 1000L,      // Max think time in ms
     val useApiFallback: Boolean = true,
-    val humanPsychMode: Boolean = true // Prefer sharp/trappy moves when eval is close
+    val humanPsychMode: Boolean = true
 )
 
 class EngineManager(private val context: Context) {
@@ -30,16 +31,18 @@ class EngineManager(private val context: Context) {
     private var sfProcess: Process? = null
     private var sfIn: BufferedWriter? = null
     private var sfOut: BufferedReader? = null
+    private var lastEvalCp: Int? = null
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS)
         .build()
 
+    fun isLocalReady(): Boolean = sfProcess != null
+
     fun startLocalStockfishIfPresent(): Boolean {
         val bin = File(context.filesDir, "stockfish")
         if (!bin.exists()) {
-            // Copy from assets/stockfish if bundled by user
             try {
                 context.assets.open("stockfish").use { input ->
                     bin.outputStream().use { output -> input.copyTo(output) }
@@ -77,7 +80,7 @@ class EngineManager(private val context: Context) {
             } else if (config.useApiFallback) {
                 analyzeViaApi(fen, config, whiteAtBottom)
             } else {
-                AnalysisResult(commentary = "Chưa có binary stockfish trong assets/ hoặc API tắt.")
+                AnalysisResult(quality = MoveQuality.GOOD)
             }
         }
 
@@ -88,15 +91,18 @@ class EngineManager(private val context: Context) {
 
         val multiPvMoves = mutableMapOf<Int, Pair<Int, List<String>>>()
         var bestMove = ""
-        var threatMove = ""
         var mateIn: Int? = null
+
+        val rxPv = Regex("""multipv (\d+)""")
+        val rxCp = Regex("""score cp (-?\d+)""")
+        val rxMate = Regex("""score mate (-?\d+)""")
 
         while (true) {
             val line = sfOut?.readLine() ?: break
             if (line.startsWith("info ") && line.contains(" pv ")) {
-                val pvIdx = Regex("""multipv (\d+)""").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 1
-                val cp = Regex("""score cp (-?\d+)""").find(line)?.groupValues?.get(1)?.toIntOrNull()
-                val mate = Regex("""score mate (-?\d+)""").find(line)?.groupValues?.get(1)?.toIntOrNull()
+                val pvIdx = rxPv.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+                val cp = rxCp.find(line)?.groupValues?.get(1)?.toIntOrNull()
+                val mate = rxMate.find(line)?.groupValues?.get(1)?.toIntOrNull()
                 val pvStr = line.substringAfter(" pv ").trim().split(" ")
                 if (pvIdx == 1 && mate != null) mateIn = mate
                 multiPvMoves[pvIdx] = (cp ?: (mate?.let { if (it > 0) 9999 else -9999 } ?: 0)) to pvStr
@@ -109,28 +115,40 @@ class EngineManager(private val context: Context) {
         val pv1 = multiPvMoves[1]
         val pv2 = multiPvMoves[2]
         val evalCp = pv1?.first ?: 0
-        threatMove = pv1?.second?.getOrNull(1) ?: ""
-
-        // Human-psychology heuristic: if enabled and 2nd/3rd line is within 35cp,
-        // flag sharp/forcing alternative (capture/check/center push) as PSYCH_TRAP.
-        // Replace with Maia ONNX model output for true Elo-conditioned human prediction.
-        val psychMove = if (config.humanPsychMode && pv2 != null && (evalCp - pv2.first) <= 35) {
+        val pvGap = if (pv2 != null) evalCp - pv2.first else 999
+        // Threat is strictly derived from the opponent's best reply after the suggested move
+        val threatMove = pv1?.second?.getOrNull(1) ?: ""
+        val psychMove = if (config.humanPsychMode && pv2 != null && pvGap <= 35) {
             pv2.second.firstOrNull() ?: ""
         } else {
             ""
         }
 
-        val arrows = buildArrows(bestMove, threatMove, psychMove, whiteAtBottom)
-        val comment = CommentaryGenerator.build(evalCp, mateIn, bestMove, threatMove, psychMove)
+        val prev = lastEvalCp
+        val delta = if (prev != null) evalCp - prev else 0
+        lastEvalCp = evalCp
+        val quality = classifyMove(delta, pvGap, config.humanPsychMode && psychMove.isNotBlank(), prev == null)
+
+        val bestArrow = parseUci(bestMove, ArrowKind.BEST_MOVE, whiteAtBottom)
+        val threatArrow = parseUci(threatMove, ArrowKind.THREAT, whiteAtBottom)
+        val psychArrow = if (psychMove.isNotBlank() && psychMove != bestMove) {
+            parseUci(psychMove, ArrowKind.PSYCH_TRAP, whiteAtBottom)
+        } else null
+
         return AnalysisResult(
             bestMoveUci = bestMove,
             threatUci = threatMove,
             psychMoveUci = psychMove,
             evalCp = evalCp,
+            prevEvalCp = prev,
+            deltaCp = delta,
             mateIn = mateIn,
+            quality = quality,
             pvLines = multiPvMoves.values.map { it.second.take(4).joinToString(" ") },
-            commentary = comment,
-            arrows = arrows
+            bestArrow = bestArrow,
+            threatArrow = threatArrow,
+            psychArrow = psychArrow,
+            badgeSquare = bestArrow?.let { it.toFile to it.toRank }
         )
     }
 
@@ -146,7 +164,7 @@ class EngineManager(private val context: Context) {
                 .build()
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    return AnalysisResult(commentary = "API lỗi: HTTP ${resp.code}")
+                    return AnalysisResult(quality = MoveQuality.GOOD)
                 }
                 val json = JSONObject(resp.body?.string().orEmpty())
                 val best = json.optString("move", "")
@@ -154,36 +172,53 @@ class EngineManager(private val context: Context) {
                 val evalCp = (evalDouble * 100).toInt()
                 val mate = if (json.has("mate") && !json.isNull("mate")) json.optInt("mate") else null
                 val cont = json.optJSONArray("continuationArr")
+                // Threat derived from suggestion continuation
                 val threat = if (cont != null && cont.length() > 1) cont.optString(1, "") else ""
-                val text = json.optString("text", "")
+
+                val prev = lastEvalCp
+                val delta = if (prev != null) evalCp - prev else 0
+                lastEvalCp = evalCp
+                val quality = classifyMove(delta, 100, false, prev == null)
+
+                val bestArrow = parseUci(best, ArrowKind.BEST_MOVE, whiteAtBottom)
+                val threatArrow = parseUci(threat, ArrowKind.THREAT, whiteAtBottom)
 
                 AnalysisResult(
                     bestMoveUci = best,
                     threatUci = threat,
                     evalCp = evalCp,
+                    prevEvalCp = prev,
+                    deltaCp = delta,
                     mateIn = mate,
-                    commentary = if (text.isNotBlank()) text else CommentaryGenerator.build(evalCp, mate, best, threat, ""),
-                    arrows = buildArrows(best, threat, "", whiteAtBottom)
+                    quality = quality,
+                    bestArrow = bestArrow,
+                    threatArrow = threatArrow,
+                    badgeSquare = bestArrow?.let { it.toFile to it.toRank }
                 )
             }
-        } catch (e: Exception) {
-            AnalysisResult(commentary = "Lỗi mạng API: ${e.message}")
+        } catch (_: Exception) {
+            AnalysisResult(quality = MoveQuality.GOOD)
         }
     }
 
-    private fun buildArrows(
-        best: String,
-        threat: String,
-        psych: String,
-        whiteAtBottom: Boolean
-    ): List<MoveArrow> {
-        val list = mutableListOf<MoveArrow>()
-        parseUci(best, ArrowKind.BEST_MOVE, whiteAtBottom)?.let(list::add)
-        parseUci(threat, ArrowKind.THREAT, whiteAtBottom)?.let(list::add)
-        if (psych.isNotBlank() && psych != best) {
-            parseUci(psych, ArrowKind.PSYCH_TRAP, whiteAtBottom)?.let(list::add)
+    private fun classifyMove(
+        deltaCp: Int,
+        pvGap: Int,
+        isPsychCandidate: Boolean,
+        isFirstRead: Boolean
+    ): MoveQuality {
+        if (isFirstRead) return MoveQuality.BEST
+        return when {
+            deltaCp >= 250 && pvGap >= 150 -> MoveQuality.BRILLIANT
+            deltaCp >= 120 && pvGap >= 100 -> MoveQuality.GREAT
+            deltaCp >= -15 -> MoveQuality.BEST
+            deltaCp >= -45 -> MoveQuality.GOOD
+            isPsychCandidate && deltaCp >= -80 -> MoveQuality.INTERESTING
+            deltaCp >= -100 -> MoveQuality.INACCURACY
+            deltaCp >= -200 -> MoveQuality.MISTAKE
+            deltaCp >= -320 -> MoveQuality.MISS
+            else -> MoveQuality.BLUNDER
         }
-        return list
     }
 
     private fun parseUci(uci: String, kind: ArrowKind, whiteAtBottom: Boolean): MoveArrow? {
@@ -198,6 +233,10 @@ class EngineManager(private val context: Context) {
         } else {
             MoveArrow(7 - ff, fr, 7 - tf, tr, kind)
         }
+    }
+
+    fun resetEvalHistory() {
+        lastEvalCp = null
     }
 
     fun release() {

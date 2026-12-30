@@ -8,18 +8,24 @@ import android.app.Service
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.IBinder
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.ViewFlipper
 import androidx.core.app.NotificationCompat
+import com.chesslens.overlay.engine.CommentaryGenerator
 import com.chesslens.overlay.engine.EngineConfig
 import com.chesslens.overlay.engine.EngineManager
+import com.chesslens.overlay.model.AnalysisResult
+import com.chesslens.overlay.model.DetectedBoard
 import com.chesslens.overlay.root.RootScreenCapture
 import com.chesslens.overlay.vision.BoardDetector
 import kotlinx.coroutines.CoroutineScope
@@ -30,12 +36,19 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 class OverlayService : Service() {
 
     private lateinit var wm: WindowManager
     private lateinit var highlightView: HighlightCanvasView
     private lateinit var panelRoot: LinearLayout
+    private lateinit var cardContainer: LinearLayout
+    private lateinit var tabFlipper: ViewFlipper
+    private lateinit var tabGeneralBtn: TextView
+    private lateinit var tabSettingBtn: TextView
+    private lateinit var qualityIcon: ImageView
+    private lateinit var statusTitle: TextView
     private lateinit var commentView: TextView
     private lateinit var engine: EngineManager
 
@@ -43,12 +56,20 @@ class OverlayService : Service() {
     private var analyzeJob: Job? = null
     private var isRealtime = false
     private var isExpanded = false
+    private var activeTab = 0 // 0 = General, 1 = Setting
     private var config = EngineConfig()
+
+    private var lastBoard: DetectedBoard? = null
+    private var lastAnalysis: AnalysisResult? = null
 
     private val strengthSteps = listOf(5, 10, 15, 20)
     private val timeStepsMs = listOf(500L, 1000L, 2500L, 5000L)
     private var strengthIdx = 3
     private var timeIdx = 1
+
+    private fun dp(value: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics
+    ).toInt()
 
     override fun onCreate() {
         super.onCreate()
@@ -58,7 +79,7 @@ class OverlayService : Service() {
         engine.startLocalStockfishIfPresent()
 
         setupHighlightLayer()
-        setupFloatingRoundPanel()
+        setupFloatingPanel()
     }
 
     private fun setupHighlightLayer() {
@@ -76,7 +97,7 @@ class OverlayService : Service() {
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun setupFloatingRoundPanel() {
+    private fun setupFloatingPanel() {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -85,99 +106,115 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 24
-            y = 220
+            x = dp(12)
+            y = dp(90)
         }
 
+        // Compact floating round bubble
         val bubble = TextView(this).apply {
             text = "CL"
-            textSize = 14f
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.argb(225, 25, 25, 30))
-                setStroke(3, Color.rgb(0, 230, 118))
+                setColor(Color.argb(235, 22, 24, 30))
+                setStroke(dp(2), Color.rgb(0, 230, 118))
             }
-            val size = 130
-            layoutParams = LinearLayout.LayoutParams(size, size)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         }
 
-        commentView = TextView(this).apply {
-            text = "Sẵn sàng"
-            textSize = 11f
-            setTextColor(Color.WHITE)
-            setPadding(16, 8, 16, 8)
-            maxWidth = 420
-        }
-
-        val controls = LinearLayout(this).apply {
+        // Wider modern rounded card (~292dp)
+        cardContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(12, 12, 12, 12)
+            setPadding(dp(12), dp(10), dp(12), dp(12))
+            layoutParams = LinearLayout.LayoutParams(dp(292), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            }
             background = GradientDrawable().apply {
-                cornerRadius = 28f
-                setColor(Color.argb(220, 20, 20, 25))
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.argb(238, 19, 21, 27))
+                setStroke(dp(1), Color.argb(90, 255, 255, 255))
             }
         }
 
-        val btnAnalyze = miniBtn("Analyze") {
-            analyzeOnce()
+        // Tab header bar (General | Setting)
+        val tabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.argb(200, 32, 36, 46))
+            }
         }
-        val btnToggle = miniBtn("RT: TẮT") { b ->
-            isRealtime = !isRealtime
-            b.text = if (isRealtime) "RT: BẬT" else "RT: TẮT"
-            if (isRealtime) startLoop() else stopLoop()
-        }
-        val btnClear = miniBtn("Xoá highlight") {
-            highlightView.clearHighlights()
-            commentView.text = "Đã xoá highlight"
-        }
-        val btnStrength = miniBtn("Sức mạnh: ${config.strengthLevel}") { b ->
-            strengthIdx = (strengthIdx + 1) % strengthSteps.size
-            config = config.copy(strengthLevel = strengthSteps[strengthIdx])
-            b.text = "Sức mạnh: ${config.strengthLevel}"
-        }
-        val btnTime = miniBtn("Time: ${config.maxThinkMs}ms") { b ->
-            timeIdx = (timeIdx + 1) % timeStepsMs.size
-            config = config.copy(maxThinkMs = timeStepsMs[timeIdx])
-            b.text = "Time: ${config.maxThinkMs}ms"
-        }
-        val btnPsych = miniBtn("Tâm lí: BẬT") { b ->
-            config = config.copy(humanPsychMode = !config.humanPsychMode)
-            b.text = if (config.humanPsychMode) "Tâm lí: BẬT" else "Tâm lí: TẮT"
-        }
+        tabGeneralBtn = makeTabPill("General", true) { switchTab(0) }
+        tabSettingBtn = makeTabPill("Setting", false) { switchTab(1) }
+        tabBar.addView(tabGeneralBtn, LinearLayout.LayoutParams(0, dp(30), 1f))
+        tabBar.addView(tabSettingBtn, LinearLayout.LayoutParams(0, dp(30), 1f))
+        cardContainer.addView(tabBar)
 
-        controls.addView(commentView)
-        controls.addView(btnAnalyze)
-        controls.addView(btnToggle)
-        controls.addView(btnClear)
-        controls.addView(btnStrength)
-        controls.addView(btnTime)
-        controls.addView(btnPsych)
+        // Slideable ViewFlipper for 2 tabs
+        tabFlipper = ViewFlipper(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        tabFlipper.addView(buildGeneralTab())
+        tabFlipper.addView(buildSettingTab())
+
+        // Horizontal swipe gesture across tabs
+        var swipeStartX = 0f
+        tabFlipper.setOnTouchListener { _, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    swipeStartX = ev.x
+                    false
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dx = ev.x - swipeStartX
+                    if (dx < -dp(40) && activeTab == 0) {
+                        switchTab(1)
+                        true
+                    } else if (dx > dp(40) && activeTab == 1) {
+                        switchTab(0)
+                        true
+                    } else false
+                }
+                else -> false
+            }
+        }
+        cardContainer.addView(tabFlipper)
 
         panelRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(bubble)
-            addView(controls)
+            addView(cardContainer)
         }
 
-        var startX = 0; var startY = 0
-        var touchX = 0f; var touchY = 0f
+        // Dragging via round bubble
+        var startX = 0
+        var startY = 0
+        var touchX = 0f
+        var touchY = 0f
         var moved = false
 
         bubble.setOnTouchListener { _, ev ->
             when (ev.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = params.x; startY = params.y
-                    touchX = ev.rawX; touchY = ev.rawY
+                    startX = params.x
+                    startY = params.y
+                    touchX = ev.rawX
+                    touchY = ev.rawY
                     moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (ev.rawX - touchX).toInt()
                     val dy = (ev.rawY - touchY).toInt()
-                    if (kotlin.math.abs(dx) > 8 || kotlin.math.abs(dy) > 8) moved = true
+                    if (abs(dx) > dp(4) || abs(dy) > dp(4)) moved = true
                     params.x = startX + dx
                     params.y = startY + dy
                     wm.updateViewLayout(panelRoot, params)
@@ -186,7 +223,7 @@ class OverlayService : Service() {
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
                         isExpanded = !isExpanded
-                        controls.visibility = if (isExpanded) View.VISIBLE else View.GONE
+                        cardContainer.visibility = if (isExpanded) View.VISIBLE else View.GONE
                     }
                     true
                 }
@@ -197,61 +234,273 @@ class OverlayService : Service() {
         wm.addView(panelRoot, params)
     }
 
-    private fun miniBtn(label: String, onClick: (Button) -> Unit): Button {
-        return Button(this).apply {
-            text = label
-            textSize = 11f
+    private fun buildGeneralTab(): LinearLayout {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        // Top status card: icon badge + move quality + short commentary
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.argb(180, 30, 34, 43))
+            }
+        }
+        qualityIcon = ImageView(this).apply {
+            val resId = resources.getIdentifier("eval_best", "drawable", packageName)
+            if (resId != 0) setImageResource(resId)
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+                marginEnd = dp(10)
+            }
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        statusTitle = TextView(this).apply {
+            text = "Sẵn sàng phân tích"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.argb(180, 45, 50, 60))
-            val lp = LinearLayout.LayoutParams(
+        }
+        commentView = TextView(this).apply {
+            text = "Bấm Analyze để đánh giá nước đi."
+            textSize = 11f
+            setTextColor(Color.rgb(190, 198, 212))
+            maxLines = 3
+        }
+        textCol.addView(statusTitle)
+        textCol.addView(commentView)
+        statusRow.addView(qualityIcon)
+        statusRow.addView(textCol)
+        root.addView(statusRow)
+
+        // Row 1: Analyze | Bình luận
+        root.addView(makeActionRow(
+            chipBtn("Analyze", Color.rgb(0, 150, 136)) { runAnalyzeOnly() },
+            chipBtn("Bình luận", Color.rgb(86, 98, 246)) { runCommentaryOnly() }
+        ))
+
+        // Row 2: Gợi ý | Đe doạ
+        root.addView(makeActionRow(
+            chipBtn("Gợi ý", Color.rgb(46, 160, 67)) { runSuggestionOnly() },
+            chipBtn("Đe doạ", Color.rgb(218, 54, 51)) { runThreatOnly() }
+        ))
+
+        // Row 3: Real-time | Xoá highlight
+        root.addView(makeActionRow(
+            chipBtn("RT: TẮT", Color.rgb(62, 68, 82)) { b ->
+                isRealtime = !isRealtime
+                b.text = if (isRealtime) "RT: BẬT" else "RT: TẮT"
+                setChipColor(b, if (isRealtime) Color.rgb(0, 168, 107) else Color.rgb(62, 68, 82))
+                if (isRealtime) startLoop() else stopLoop()
+            },
+            chipBtn("Xoá highlight", Color.rgb(92, 60, 60)) {
+                highlightView.clearHighlights()
+                statusTitle.text = "Đã xoá highlight"
+            }
+        ))
+
+        return root
+    }
+
+    private fun buildSettingTab(): LinearLayout {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val engineStatus = TextView(this).apply {
+            text = "Engine: ${if (engine.isLocalReady()) "Stockfish Local" else "API Fallback (chess-api)"}"
+            textSize = 11f
+            setTextColor(Color.rgb(160, 210, 190))
+            setPadding(dp(4), 0, dp(4), dp(8))
+        }
+        root.addView(engineStatus)
+
+        root.addView(makeActionRow(
+            chipBtn("Sức mạnh: ${config.strengthLevel}", Color.rgb(52, 58, 72)) { b ->
+                strengthIdx = (strengthIdx + 1) % strengthSteps.size
+                config = config.copy(strengthLevel = strengthSteps[strengthIdx])
+                b.text = "Sức mạnh: ${config.strengthLevel}"
+            },
+            chipBtn("Time: ${config.maxThinkMs}ms", Color.rgb(52, 58, 72)) { b ->
+                timeIdx = (timeIdx + 1) % timeStepsMs.size
+                config = config.copy(maxThinkMs = timeStepsMs[timeIdx])
+                b.text = "Time: ${config.maxThinkMs}ms"
+            }
+        ))
+
+        root.addView(makeActionRow(
+            chipBtn("Tâm lí: BẬT", Color.rgb(180, 130, 30)) { b ->
+                config = config.copy(humanPsychMode = !config.humanPsychMode)
+                b.text = if (config.humanPsychMode) "Tâm lí: BẬT" else "Tâm lí: TẮT"
+                setChipColor(b, if (config.humanPsychMode) Color.rgb(180, 130, 30) else Color.rgb(62, 68, 82))
+            },
+            chipBtn("Reset Eval", Color.rgb(62, 68, 82)) {
+                engine.resetEvalHistory()
+                lastAnalysis = null
+                statusTitle.text = "Đã reset lịch sử đánh giá"
+            }
+        ))
+
+        return root
+    }
+
+    private fun switchTab(index: Int) {
+        activeTab = index
+        tabFlipper.displayedChild = index
+        updateTabStyle(tabGeneralBtn, index == 0)
+        updateTabStyle(tabSettingBtn, index == 1)
+    }
+
+    private fun makeTabPill(label: String, active: Boolean, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            updateTabStyle(this, active)
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun updateTabStyle(tv: TextView, active: Boolean) {
+        tv.setTextColor(if (active) Color.WHITE else Color.rgb(155, 162, 178))
+        tv.background = GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
+            setColor(if (active) Color.rgb(0, 150, 136) else Color.TRANSPARENT)
+        }
+    }
+
+    private fun makeActionRow(left: TextView, right: TextView): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            lp.setMargins(0, 6, 0, 0)
-            layoutParams = lp
+            ).apply { topMargin = dp(8) }
+            addView(left, LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginEnd = dp(4) })
+            addView(right, LinearLayout.LayoutParams(0, dp(36), 1f).apply { marginStart = dp(4) })
+        }
+    }
+
+    private fun chipBtn(label: String, bgColor: Int, onClick: (TextView) -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setChipColor(this, bgColor)
             setOnClickListener { onClick(this) }
         }
     }
 
-    private fun analyzeOnce() {
-        commentView.text = "Đang phân tích..."
+    private fun setChipColor(tv: TextView, color: Int) {
+        tv.background = GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
+            setColor(color)
+        }
+    }
+
+    // 1. Separate Analyze: evaluates current move quality + shows icon badge
+    private fun runAnalyzeOnly() {
+        statusTitle.text = "Đang Analyze..."
         scope.launch(Dispatchers.Default) {
-            val frame = RootScreenCapture.captureFrame()
-            if (frame == null) {
-                launch(Dispatchers.Main) { commentView.text = "Chụp màn hình thất bại (kiểm tra Root)" }
-                return@launch
-            }
-            val board = BoardDetector.detect(frame)
-            frame.recycle()
-            if (board == null) {
-                launch(Dispatchers.Main) { commentView.text = "Không thấy bàn cờ" }
-                return@launch
-            }
+            val board = captureAndDetect() ?: return@launch
             val res = engine.analyze(board.fen, config, board.whiteAtBottom)
+            lastBoard = board
+            lastAnalysis = res
             launch(Dispatchers.Main) {
-                highlightView.update(board.bounds, board.type.cols, board.type.rows, res.arrows)
-                commentView.text = "[${board.type.label}] ${res.commentary}"
+                updateQualityIcon(res.quality.drawableName)
+                statusTitle.text = "${res.quality.label} (${"%.2f".format(res.evalCp / 100.0)})"
+                highlightView.showBadge(board.bounds, board.type.cols, board.type.rows, res.badgeSquare, res.quality)
             }
         }
+    }
+
+    // 2. Separate Commentary: strictly built from latest Analysis result
+    private fun runCommentaryOnly() {
+        val res = lastAnalysis
+        if (res == null) {
+            commentView.text = "Chưa có dữ liệu. Hãy bấm Analyze trước."
+            return
+        }
+        commentView.text = CommentaryGenerator.buildFromAnalysis(res)
+    }
+
+    // 3. Separate Suggestion: draws green best move (+ amber psych trap if enabled)
+    private fun runSuggestionOnly() {
+        scope.launch(Dispatchers.Default) {
+            val board = lastBoard ?: captureAndDetect() ?: return@launch
+            val res = lastAnalysis ?: engine.analyze(board.fen, config, board.whiteAtBottom)
+            lastBoard = board
+            lastAnalysis = res
+            launch(Dispatchers.Main) {
+                highlightView.showSuggestion(
+                    board.bounds, board.type.cols, board.type.rows,
+                    res.bestArrow, if (config.humanPsychMode) res.psychArrow else null
+                )
+                statusTitle.text = "Gợi ý: ${res.bestMoveUci.ifBlank { "—" }}"
+            }
+        }
+    }
+
+    // 4. Separate Threat: strictly based on the suggestion's continuation reply
+    private fun runThreatOnly() {
+        val board = lastBoard
+        val res = lastAnalysis
+        if (board == null || res == null) {
+            statusTitle.text = "Cần bấm Gợi ý/Analyze trước"
+            return
+        }
+        highlightView.showThreat(board.bounds, board.type.cols, board.type.rows, res.threatArrow)
+        statusTitle.text = "Đe doạ sau ${res.bestMoveUci}: ${res.threatUci.ifBlank { "không rõ" }}"
+    }
+
+    private fun updateQualityIcon(drawableName: String) {
+        val resId = resources.getIdentifier(drawableName, "drawable", packageName)
+        if (resId != 0) qualityIcon.setImageResource(resId)
+    }
+
+    private fun captureAndDetect(): DetectedBoard? {
+        val frame = RootScreenCapture.captureFrame() ?: run {
+            scope.launch(Dispatchers.Main) { statusTitle.text = "Lỗi chụp Root" }
+            return null
+        }
+        val board = BoardDetector.detect(frame)
+        frame.recycle()
+        if (board == null) {
+            scope.launch(Dispatchers.Main) { statusTitle.text = "Không thấy bàn cờ" }
+        }
+        return board
     }
 
     private fun startLoop() {
         analyzeJob?.cancel()
         analyzeJob = scope.launch(Dispatchers.Default) {
             while (isActive && isRealtime) {
-                val frame = RootScreenCapture.captureFrame()
-                if (frame != null) {
-                    val board = BoardDetector.detect(frame)
-                    frame.recycle()
-                    if (board != null) {
-                        val res = engine.analyze(board.fen, config, board.whiteAtBottom)
-                        launch(Dispatchers.Main) {
-                            highlightView.update(board.bounds, board.type.cols, board.type.rows, res.arrows)
-                            commentView.text = "[${board.type.label}] ${res.commentary}"
-                        }
+                val board = captureAndDetect()
+                if (board != null) {
+                    val res = engine.analyze(board.fen, config, board.whiteAtBottom)
+                    lastBoard = board
+                    lastAnalysis = res
+                    launch(Dispatchers.Main) {
+                        updateQualityIcon(res.quality.drawableName)
+                        statusTitle.text = "${res.quality.label} (${"%.2f".format(res.evalCp / 100.0)})"
+                        commentView.text = CommentaryGenerator.buildFromAnalysis(res)
+                        highlightView.showBadge(board.bounds, board.type.cols, board.type.rows, res.badgeSquare, res.quality)
+                        highlightView.showSuggestion(
+                            board.bounds, board.type.cols, board.type.rows,
+                            res.bestArrow, if (config.humanPsychMode) res.psychArrow else null
+                        )
+                        highlightView.showThreat(board.bounds, board.type.cols, board.type.rows, res.threatArrow)
                     }
                 }
-                delay(400L)
+                delay(450L)
             }
         }
     }
