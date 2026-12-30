@@ -84,6 +84,7 @@ class OverlayService : Service() {
     @Volatile private var myLastComment: String = ""
     @Volatile private var oppLastComment: String = ""
     @Volatile private var lastMovedIsWhite: Boolean? = null
+    @Volatile private var lastMoveIsSacrifice: Boolean = false
     @Volatile private var lastMoveCtx: MoveContext = MoveContext()
     @Volatile private var geminiApiKey: String = ""
     @Volatile private var useAiCommentary: Boolean = false
@@ -465,6 +466,7 @@ class OverlayService : Service() {
                 myLastComment = ""
                 oppLastComment = ""
                 lastMovedIsWhite = null
+                lastMoveIsSacrifice = false
                 lastMoveWasBook = false
                 engine?.resetEvalHistory()
                 lastSig = 0L
@@ -552,19 +554,22 @@ class OverlayService : Service() {
                         val movedIsWhite = movedPieceChar in 'A'..'Z'
                         lastMovedIsWhite = movedIsWhite
                         lastMovedWasMine = (movedIsWhite == (mySide == 'w'))
+                        lastMoveIsSacrifice = isMoveSacrifice(
+                            oldGrid, curGrid, moveInfo.first, movedIsWhite, moveInfo.second.capturedPiece
+                        )
                         lastMoveWasBook = OpeningBook.recordAndIsBook(moveInfo.second.lastMoveUci)
                     }
                 }
                 prevBoardGrid = Array(8) { r -> curGrid[r].clone() }
 
-                val fen = track.state.toFen(mySide)
+                val fen = track.state.toFen(track.state.turn)
                 if (fen != lastFenAnalyzed) {
                     lastFenAnalyzed = fen
                     val sideLabel = if (det.flipped) "Đen" else "Trắng"
                     mainHandler.post {
                         sideInfoView.text = "Phe: $sideLabel • Track: ${track.mode} • ${det.pieceCount} quân"
                     }
-                    engine?.analyze(fen, config, det.flipped, lastMovedIsWhite)
+                    engine?.analyze(fen, config, det.flipped, lastMovedIsWhite, lastMoveCtx.movedPiece, lastMoveCtx.capturedPiece, lastMoveIsSacrifice)
                 }
             }
             bmp.recycle()
@@ -578,17 +583,13 @@ class OverlayService : Service() {
         val effectiveRes = res.copy(quality = effectiveQuality)
 
         val sq = lastActualMoveToScreen
-        // Analyze badge strictly for OUR side's moves only
-        if (sq != null && lastMovedWasMine) {
-            mySquareBadge = SquareBadge(sq, effectiveQuality)
-        }
-
-        updateQualityIcon(effectiveQuality.drawableName)
-        statusTitle.text = "${effectiveQuality.label} (${"%.2f".format(res.evalCp / 100.0)})"
         val ctxSnapshot = lastMoveCtx.copy(fen = lastFenAnalyzed)
         val isMine = lastMovedWasMine
-        // Commentary strictly for OUR side only, raw text <= 36 chars, no "Ta:"/"Địch:" prefix
+        // Badge, quality icon, coach icon, status title, and commentary strictly update ONLY on OUR moves
         if (sq != null && isMine) {
+            mySquareBadge = SquareBadge(sq, effectiveQuality)
+            updateQualityIcon(effectiveQuality.drawableName)
+            statusTitle.text = "${effectiveQuality.label} (${"%.2f".format(res.evalCp / 100.0)})"
             val localMsg = CommentaryGenerator.buildSmartLocal(effectiveRes, ctxSnapshot)
             myLastComment = localMsg
             coachChatText.text = localMsg
@@ -731,6 +732,97 @@ class OverlayService : Service() {
             .putBoolean("is_observing", isObserving)
             .putBoolean("use_ai_commentary", useAiCommentary)
             .apply()
+    }
+
+    private fun pieceValue(ch: Char): Int = when (ch.lowercaseChar()) {
+        'p' -> 1; 'n' -> 3; 'b' -> 3; 'r' -> 5; 'q' -> 9; else -> 0
+    }
+
+    /**
+     * Checks whether the move genuinely offers a material sacrifice:
+     * 1. Moved piece lands on a square attacked by a strictly cheaper enemy piece, OR
+     * 2. Moved piece lands undefended while attacked by any enemy piece, OR
+     * 3. Any higher-value friendly piece (N/B/R/Q) is newly left hanging/attacked by a cheaper piece
+     *    without capturing equal-or-higher value immediately.
+     */
+    private fun isMoveSacrifice(
+        oldGrid: Array<CharArray>,
+        newGrid: Array<CharArray>,
+        dest: Pair<Int, Int>,
+        movedIsWhite: Boolean,
+        capturedPiece: Char
+    ): Boolean {
+        val (dr, dc) = dest
+        val movedPiece = newGrid[dr][dc]
+        val mVal = pieceValue(movedPiece)
+        val cVal = pieceValue(capturedPiece)
+        if (mVal == 0) return false
+
+        val minOppAttacker = minAttackerValue(newGrid, dr, dc, !movedIsWhite)
+        val defended = minAttackerValue(newGrid, dr, dc, movedIsWhite) < 99
+
+        // Direct sacrifice on destination square (ignoring simple equal pawn trade)
+        if (minOppAttacker < 99) {
+            if (minOppAttacker < mVal && cVal < mVal) return true
+            if (!defended && mVal >= 3 && cVal < mVal) return true
+        }
+        // Indirect sacrifice: another friendly piece (N/B/R/Q) is attacked by cheaper enemy or undefended
+        for (r in 0..7) {
+            for (c in 0..7) {
+                if (r == dr && c == dc) continue
+                val p = newGrid[r][c]
+                if (p == '.' || (p in 'A'..'Z') != movedIsWhite) continue
+                val pv = pieceValue(p)
+                if (pv < 3) continue
+                val oppAtt = minAttackerValue(newGrid, r, c, !movedIsWhite)
+                val wasAtt = minAttackerValue(oldGrid, r, c, !movedIsWhite)
+                val def = minAttackerValue(newGrid, r, c, movedIsWhite) < 99
+                if (oppAtt < 99 && wasAtt == 99 && (oppAtt < pv || !def) && cVal < pv) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun minAttackerValue(grid: Array<CharArray>, tr: Int, tc: Int, byWhite: Boolean): Int {
+        var minV = 99
+        fun check(r: Int, c: Int, expected: Char) {
+            if (r in 0..7 && c in 0..7) {
+                val p = grid[r][c]
+                if (p == if (byWhite) expected.uppercaseChar() else expected.lowercaseChar()) {
+                    val v = pieceValue(p).let { if (it == 0) 98 else it }
+                    if (v < minV) minV = v
+                }
+            }
+        }
+        // Pawns
+        val pRow = if (byWhite) tr + 1 else tr - 1
+        check(pRow, tc - 1, 'p'); check(pRow, tc + 1, 'p')
+        // Knights
+        for ((dr, dc) in arrayOf(-2 to -1, -2 to 1, -1 to -2, -1 to 2, 1 to -2, 1 to 2, 2 to -1, 2 to 1)) {
+            check(tr + dr, tc + dc, 'n')
+        }
+        // Kings
+        for (dr in -1..1) for (dc in -1..1) if (dr != 0 || dc != 0) check(tr + dr, tc + dc, 'k')
+        // Sliding R/Q (orthogonal) & B/Q (diagonal)
+        fun scan(dr: Int, dc: Int, p1: Char, p2: Char) {
+            var r = tr + dr; var c = tc + dc
+            while (r in 0..7 && c in 0..7) {
+                val p = grid[r][c]
+                if (p != '.') {
+                    if ((p in 'A'..'Z') == byWhite && (p.lowercaseChar() == p1 || p.lowercaseChar() == p2)) {
+                        val v = pieceValue(p)
+                        if (v < minV) minV = v
+                    }
+                    break
+                }
+                r += dr; c += dc
+            }
+        }
+        scan(-1, 0, 'r', 'q'); scan(1, 0, 'r', 'q'); scan(0, -1, 'r', 'q'); scan(0, 1, 'r', 'q')
+        scan(-1, -1, 'b', 'q'); scan(-1, 1, 'b', 'q'); scan(1, -1, 'b', 'q'); scan(1, 1, 'b', 'q')
+        return minV
     }
 
     private fun formatDualComment(): String {

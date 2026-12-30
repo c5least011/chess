@@ -11,6 +11,7 @@ import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import kotlin.concurrent.thread
+import kotlin.math.exp
 
 data class EngineConfig(
     val strengthLevel: Int = 20,
@@ -31,11 +32,17 @@ class StockfishEngine(
     private var pendingConfig: EngineConfig = EngineConfig()
     private var pendingFlipped: Boolean = false
     private var pendingMovedWasWhite: Boolean? = null
+    private var pendingMovedPiece: Char = '.'
+    private var pendingCapturedPiece: Char = '.'
+    private var pendingIsSacrifice: Boolean = false
     private var activeSearch = false
     private var activeConfig: EngineConfig = EngineConfig()
     private var activeFlipped: Boolean = false
     private var activeTurnIsWhite: Boolean = true
     private var activeMovedWasWhite: Boolean? = null
+    private var activeMovedPiece: Char = '.'
+    private var activeCapturedPiece: Char = '.'
+    private var activeIsSacrifice: Boolean = false
     private var searchStartMs: Long = 0L
     private var lastWhiteEvalCp: Int? = null
     private val pvMap = mutableMapOf<Int, Pair<Int, List<String>>>()
@@ -80,6 +87,9 @@ class StockfishEngine(
                             activeConfig = cfg
                             activeFlipped = flp
                             activeMovedWasWhite = movedW
+                            activeMovedPiece = pendingMovedPiece
+                            activeCapturedPiece = pendingCapturedPiece
+                            activeIsSacrifice = pendingIsSacrifice
                             activeTurnIsWhite = fenToRun?.split(" ")?.getOrNull(1) != "b"
                             pvMap.clear()
                             activeMate = null
@@ -133,7 +143,13 @@ class StockfishEngine(
                             val quality = classifyMove(
                                 cpLoss = cpLoss,
                                 pvGap = pvGap,
+                                prevMoverEval = if (prevWhiteCp != null && movedW != null) {
+                                    if (movedW) prevWhiteCp else -prevWhiteCp
+                                } else moverEval,
                                 moverEval = moverEval,
+                                movedPiece = activeMovedPiece,
+                                capturedPiece = activeCapturedPiece,
+                                isSacrifice = activeIsSacrifice,
                                 hasMove = (prevWhiteCp != null && movedW != null)
                             )
 
@@ -209,7 +225,15 @@ class StockfishEngine(
         }
     }
 
-    fun analyze(fen: String, config: EngineConfig, flipped: Boolean, movedWasWhite: Boolean? = null) {
+    fun analyze(
+        fen: String,
+        config: EngineConfig,
+        flipped: Boolean,
+        movedWasWhite: Boolean? = null,
+        movedPiece: Char = '.',
+        capturedPiece: Char = '.',
+        isSacrifice: Boolean = false
+    ) {
         if (process?.isAlive != true) {
             spawnProcess()
         }
@@ -218,6 +242,9 @@ class StockfishEngine(
             pendingConfig = config
             pendingFlipped = flipped
             pendingMovedWasWhite = movedWasWhite
+            pendingMovedPiece = movedPiece
+            pendingCapturedPiece = capturedPiece
+            pendingIsSacrifice = isSacrifice
             activeSearch = false
             searchStartMs = 0L
         }
@@ -233,23 +260,71 @@ class StockfishEngine(
         }
     }
 
+    /**
+     * Unified Win%-Loss (Expected Points) classification for ALL move qualities (Chess.com style).
+     * Maps centipawns to win probability: W(cp) = 100 / (1 + exp(-0.00368208 * cp))
+     * so losing 100cp in an equal game counts far more than losing 100cp at +12.0.
+     */
+    private fun winPercent(cp: Int): Double {
+        val clamped = cp.coerceIn(-4000, 4000).toDouble()
+        return 100.0 / (1.0 + exp(-0.00368208 * clamped))
+    }
+
     private fun classifyMove(
         cpLoss: Int,
         pvGap: Int,
+        prevMoverEval: Int,
         moverEval: Int,
+        movedPiece: Char,
+        capturedPiece: Char,
+        isSacrifice: Boolean,
         hasMove: Boolean
     ): MoveQuality {
         if (!hasMove) return MoveQuality.BEST
-        return when {
-            cpLoss <= 5 && pvGap >= 260 && moverEval in 180..1200 -> MoveQuality.BRILLIANT
-            cpLoss <= 12 && pvGap >= 160 -> MoveQuality.GREAT
-            cpLoss <= 18 -> MoveQuality.BEST
-            cpLoss <= 50 -> MoveQuality.GOOD
-            cpLoss <= 105 -> MoveQuality.INACCURACY
-            cpLoss <= 210 -> MoveQuality.MISTAKE
-            cpLoss <= 340 -> MoveQuality.MISS
-            else -> MoveQuality.BLUNDER
+
+        val prevWin = winPercent(prevMoverEval)
+        val currWin = winPercent(moverEval)
+        val winLoss = (prevWin - currWin).coerceAtLeast(0.0)
+        val secondWin = winPercent((moverEval - pvGap).coerceAtLeast(-4000))
+        val pvGapWin = (currWin - secondWin).coerceAtLeast(0.0)
+
+        // 1. BLUNDER: huge Win% drop (> 20%), or hanging big material into a losing spot
+        val isBlunder = winLoss > 20.0 ||
+            (cpLoss >= 280 && currWin < 35.0) ||
+            (prevMoverEval >= -80 && moverEval <= -300)
+        if (isBlunder) return MoveQuality.BLUNDER
+
+        // 2. MISS: threw away a clearly winning position (>= 75% win) without falling completely lost
+        val isMiss = prevWin >= 75.0 && winLoss >= 14.0 && currWin >= 35.0
+        if (isMiss) return MoveQuality.MISS
+
+        // 3. MISTAKE / INACCURACY / INTERESTING
+        if (winLoss >= 10.0) return MoveQuality.MISTAKE
+        if (winLoss >= 5.0) {
+            // Interesting (!?): sharp sacrifice or risky tactical try keeping game alive
+            return if (isSacrifice && currWin >= 38.0 && winLoss <= 8.5) {
+                MoveQuality.INTERESTING
+            } else {
+                MoveQuality.INACCURACY
+            }
         }
+
+        // 4. BRILLIANT (!!): real sacrifice, sound, game not already trivially won, clear edge over alternatives
+        val isBrilliant = isSacrifice &&
+            winLoss <= 2.2 &&
+            moverEval >= -30 &&
+            prevWin < 92.0 &&
+            (pvGap >= 120 || pvGapWin >= 6.0)
+        if (isBrilliant) return MoveQuality.BRILLIANT
+
+        // 5. GREAT (!): only good move in a sharp non-trivial position
+        val isGreat = winLoss <= 2.5 &&
+            prevWin < 92.0 &&
+            (pvGap >= 160 || pvGapWin >= 10.0)
+        if (isGreat) return MoveQuality.GREAT
+
+        // 6. BEST (★) / GOOD (👍)
+        return if (winLoss <= 1.5 || cpLoss <= 15) MoveQuality.BEST else MoveQuality.GOOD
     }
 
     private fun parseUci(uci: String, kind: ArrowKind, flipped: Boolean): MoveArrow? {
