@@ -14,4 +14,3 @@
 2. Tải binary `stockfish` biên dịch cho `arm64-v8a` -> đặt vào `app/src/main/assets/stockfish`.
 3. Thay stub `classifyToFen()` trong `BoardDetector.kt` bằng model TFLite/ONNX nhận diện từng ô quân cờ (cờ vua/tướng/vây).
 4. (Tuỳ chọn) Gắn `onnxruntime-android` + model Maia (`maia-1500.onnx`) thay thế heuristic tâm lí trong `EngineManager.kt`.
-# chess

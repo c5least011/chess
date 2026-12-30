@@ -121,6 +121,9 @@ class OverlayService : Service() {
             }
         }
 
+        val btnAnalyze = miniBtn("Analyze") {
+            analyzeOnce()
+        }
         val btnToggle = miniBtn("RT: TẮT") { b ->
             isRealtime = !isRealtime
             b.text = if (isRealtime) "RT: BẬT" else "RT: TẮT"
@@ -146,6 +149,7 @@ class OverlayService : Service() {
         }
 
         controls.addView(commentView)
+        controls.addView(btnAnalyze)
         controls.addView(btnToggle)
         controls.addView(btnClear)
         controls.addView(btnStrength)
@@ -206,6 +210,28 @@ class OverlayService : Service() {
             lp.setMargins(0, 6, 0, 0)
             layoutParams = lp
             setOnClickListener { onClick(this) }
+        }
+    }
+
+    private fun analyzeOnce() {
+        commentView.text = "Đang phân tích..."
+        scope.launch(Dispatchers.Default) {
+            val frame = RootScreenCapture.captureFrame()
+            if (frame == null) {
+                launch(Dispatchers.Main) { commentView.text = "Chụp màn hình thất bại (kiểm tra Root)" }
+                return@launch
+            }
+            val board = BoardDetector.detect(frame)
+            frame.recycle()
+            if (board == null) {
+                launch(Dispatchers.Main) { commentView.text = "Không thấy bàn cờ" }
+                return@launch
+            }
+            val res = engine.analyze(board.fen, config, board.whiteAtBottom)
+            launch(Dispatchers.Main) {
+                highlightView.update(board.bounds, board.type.cols, board.type.rows, res.arrows)
+                commentView.text = "[${board.type.label}] ${res.commentary}"
+            }
         }
     }
 

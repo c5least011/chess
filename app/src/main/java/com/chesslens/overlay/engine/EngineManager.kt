@@ -94,9 +94,9 @@ class EngineManager(private val context: Context) {
         while (true) {
             val line = sfOut?.readLine() ?: break
             if (line.startsWith("info ") && line.contains(" pv ")) {
-                val pvIdx = Regex("multipv (\d+)").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 1
-                val cp = Regex("score cp (-?\d+)").find(line)?.groupValues?.get(1)?.toIntOrNull()
-                val mate = Regex("score mate (-?\d+)").find(line)?.groupValues?.get(1)?.toIntOrNull()
+                val pvIdx = Regex("""multipv (\d+)""").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+                val cp = Regex("""score cp (-?\d+)""").find(line)?.groupValues?.get(1)?.toIntOrNull()
+                val mate = Regex("""score mate (-?\d+)""").find(line)?.groupValues?.get(1)?.toIntOrNull()
                 val pvStr = line.substringAfter(" pv ").trim().split(" ")
                 if (pvIdx == 1 && mate != null) mateIn = mate
                 multiPvMoves[pvIdx] = (cp ?: (mate?.let { if (it > 0) 9999 else -9999 } ?: 0)) to pvStr
