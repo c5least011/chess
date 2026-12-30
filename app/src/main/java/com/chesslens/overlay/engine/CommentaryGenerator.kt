@@ -30,7 +30,10 @@ object CommentaryGenerator {
         else -> "quân"
     }
 
-    private fun clip36(s: String): String = s.trim().let { if (it.length <= 36) it else it.take(36).trimEnd() }
+    private fun clip36(s: String): String {
+        val words = s.trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        return if (words.size <= 36) words.joinToString(" ") else words.take(36).joinToString(" ")
+    }
 
     fun buildSmartLocal(res: AnalysisResult, ctx: MoveContext): String {
         val mv = ctx.lastMoveUci
@@ -121,7 +124,7 @@ object CommentaryGenerator {
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             }
             val prompt = buildString {
-                append("Bình luận tiếng Việt cực ngắn gọn dưới 36 kí tự, súc tích, không ghi chữ Ta hay Địch. ")
+                append("Bình luận tiếng Việt chi tiết, súc tích dưới 36 từ, nêu rõ lý do tốt/xấu và mối đe doạ, không ghi chữ Ta hay Địch. ")
                 append("Không ghi số eval dài dòng. ")
                 append("FEN: ${ctx.fen}. ")
                 if (ctx.lastMoveUci.isNotBlank()) append("Vừa đi: ${ctx.lastMoveUci} (${res.quality.label}). ")
@@ -149,7 +152,7 @@ object CommentaryGenerator {
                     .getJSONObject(0)
                     .getString("text")
                     .trim()
-                if (text.isNotBlank()) text.take(36).trim() else local.take(36).trim()
+                if (text.isNotBlank()) clip36(text) else clip36(local)
             } else local
         } catch (_: Exception) {
             local

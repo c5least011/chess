@@ -227,8 +227,8 @@ class OverlayService : Service() {
             text = "Đang tải ONNX + Stockfish..."
             textSize = 11f
             setTextColor(Color.WHITE)
-            maxWidth = dp(220)
-            maxLines = 2
+            maxWidth = dp(235)
+            maxLines = 4
         }
         coachChatBox.addView(coachIcon)
         coachChatBox.addView(coachChatText)
@@ -589,12 +589,12 @@ class OverlayService : Service() {
         val isMine = lastMovedWasMine
         // Commentary strictly for OUR side only, raw text <= 36 chars, no "Ta:"/"Địch:" prefix
         if (sq != null && isMine) {
-            val localMsg = CommentaryGenerator.buildSmartLocal(effectiveRes, ctxSnapshot).take(36)
+            val localMsg = CommentaryGenerator.buildSmartLocal(effectiveRes, ctxSnapshot)
             myLastComment = localMsg
             coachChatText.text = localMsg
             if (useAiCommentary && geminiApiKey.isNotBlank() && toggleCommentary && !lastMoveWasBook) {
                 thread(isDaemon = true) {
-                    val aiMsg = CommentaryGenerator.buildWithOptionalAi(effectiveRes, ctxSnapshot, geminiApiKey).take(36)
+                    val aiMsg = CommentaryGenerator.buildWithOptionalAi(effectiveRes, ctxSnapshot, geminiApiKey)
                     mainHandler.post {
                         myLastComment = aiMsg
                         coachChatText.text = aiMsg
