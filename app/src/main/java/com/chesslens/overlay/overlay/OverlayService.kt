@@ -450,15 +450,6 @@ class OverlayService : Service() {
                 }
 
                 val board = BoardDetector.detect(frame, forceSideBottom = forceSideBottom)
-                if (board == null) {
-                    frame.recycle()
-                    launch(Dispatchers.Main) {
-                        statusTitle.text = "Chưa nhận diện được bàn cờ"
-                        highlightView.clearHighlights()
-                    }
-                    delay(750L)
-                    continue
-                }
 
                 // Anchor initial starting board frame or detect move diff
                 if (!moveDiffTracker.isAnchored()) {

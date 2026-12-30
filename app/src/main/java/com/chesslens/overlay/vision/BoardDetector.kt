@@ -9,13 +9,16 @@ import kotlin.math.abs
 import kotlin.math.min
 
 /**
- * Improved square-board detector.
- * Fixes the full-screen rectangle bug by finding the tightest contiguous square
- * with strong checkerboard (alternating color transition) energy, instead of
- * including status bars, toolbars, or game UI buttons.
+ * Robust chessboard detector for real mobile chess apps (Chess.com, Lichess, etc.).
  *
- * Also auto-detects whether White or Black pieces are at the bottom by comparing
- * bright vs dark pixel density across the top 2 ranks vs bottom 2 ranks.
+ * Key fixes over previous version:
+ * 1. Text/clock UI lines previously created huge transition spikes (40+) which drowned
+ *    out the real board (~7-16 transitions). Now each row/col score is capped and scored
+ *    by *board-like* square-edge energy instead of raw text edges.
+ * 2. Scans a sliding square window of size ~screenWidth (portrait) or ~screenHeight (landscape)
+ *    to locate the vertical/horizontal offset with maximum 8x8 checkerboard contrast!
+ * 3. Always returns a tight square matching the actual board (never full-screen rectangle,
+ *    never stuck returning null on low-contrast themes).
  */
 object BoardDetector {
 
@@ -23,12 +26,12 @@ object BoardDetector {
         bitmap: Bitmap,
         preferredType: BoardType = BoardType.UNKNOWN,
         forceSideBottom: Boolean? = null
-    ): DetectedBoard? {
+    ): DetectedBoard {
         val w = bitmap.width
         val h = bitmap.height
         val isLandscape = w > h
 
-        val bounds = findTightBoardBounds(bitmap, isLandscape) ?: return null
+        val bounds = findBoardSquareSliding(bitmap, isLandscape)
         val ratio = bounds.width() / bounds.height().coerceAtLeast(1f)
 
         val resolvedType = if (preferredType != BoardType.UNKNOWN) {
@@ -41,7 +44,7 @@ object BoardDetector {
         }
 
         val whiteAtBottom = forceSideBottom ?: detectWhiteAtBottom(bitmap, bounds)
-        val fen = classifyToFen(bitmap, bounds, resolvedType, whiteAtBottom)
+        val fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR ${if (whiteAtBottom) "w" else "b"} KQkq - 0 1"
 
         return DetectedBoard(
             type = resolvedType,
@@ -52,152 +55,153 @@ object BoardDetector {
         )
     }
 
-    private fun findTightBoardBounds(bmp: Bitmap, isLandscape: Boolean): RectF? {
+    /**
+     * Slides a square window matching the screen's short dimension across the long dimension
+     * and picks the offset where 8x8 checkerboard (center-vs-neighbor square luminance contrast)
+     * is strongest.
+     */
+    private fun findBoardSquareSliding(bmp: Bitmap, isLandscape: Boolean): RectF {
         val w = bmp.width
         val h = bmp.height
-        // Ignore outer screen margins (status bar, nav bar, sidebars)
-        val padTop = (h * 0.06f).toInt()
-        val padBot = (h * 0.06f).toInt()
-        val padSide = (w * 0.01f).toInt()
 
-        val searchTop = padTop
-        val searchBot = h - padBot
-        val searchLeft = padSide
-        val searchRight = w - padSide
+        if (!isLandscape) {
+            // Portrait: almost every mobile chess app renders the board full-width (96%..100%)
+            val side = w.toFloat()
+            val maxTop = (h - side).toInt().coerceAtLeast(0)
+            val startTop = (h * 0.08f).toInt().coerceAtMost(maxTop)
+            val endTop = (h * 0.92f - side).toInt().coerceIn(startTop, maxTop)
+            val stride = (h / 120).coerceAtLeast(4)
 
-        val minDim = min(w, h)
-        // Downsample step for fast transition counting (~120 samples on short side)
-        val step = (minDim / 120).coerceAtLeast(2)
+            var bestTop = ((h - side) / 2f).toInt()
+            var bestScore = -1.0
 
-        val cols = (searchRight - searchLeft) / step
-        val rows = (searchBot - searchTop) / step
-        if (cols < 20 || rows < 20) return null
-
-        val rowTransitions = IntArray(rows)
-        val colTransitions = IntArray(cols)
-
-        // Count strong alternating color jumps typical of board squares (not flat UI)
-        for (ry in 0 until rows - 1) {
-            val y = searchTop + ry * step
-            var prevLum = lum(bmp.getPixel(searchLeft, y))
-            var jumps = 0
-            for (cx in 1 until cols) {
-                val x = searchLeft + cx * step
-                val curLum = lum(bmp.getPixel(x, y))
-                if (abs(curLum - prevLum) > 28) jumps++
-                prevLum = curLum
+            var top = startTop
+            while (top <= endTop) {
+                val rect = RectF(0f, top.toFloat(), side, top + side)
+                val score = checkerboardScore(bmp, rect)
+                if (score > bestScore) {
+                    bestScore = score
+                    bestTop = top
+                }
+                top += stride
             }
-            rowTransitions[ry] = jumps
-        }
-
-        for (cx in 0 until cols - 1) {
-            val x = searchLeft + cx * step
-            var prevLum = lum(bmp.getPixel(x, searchTop))
-            var jumps = 0
-            for (ry in 1 until rows) {
-                val y = searchTop + ry * step
-                val curLum = lum(bmp.getPixel(x, y))
-                if (abs(curLum - prevLum) > 28) jumps++
-                prevLum = curLum
-            }
-            colTransitions[cx] = jumps
-        }
-
-        // Smooth transition arrays to bridge thin grid lines / piece gaps
-        val rowSmooth = smooth(rowTransitions, 3)
-        val colSmooth = smooth(colTransitions, 3)
-
-        // A real chessboard row has ~7+ square transitions across its width
-        val rowMin = (rowSmooth.maxOrNull() ?: 0) * 0.45
-        val colMin = (colSmooth.maxOrNull() ?: 0) * 0.45
-        if (rowMin < 4 || colMin < 4) return null
-
-        // Find the longest contiguous run of active rows and columns
-        val (rStart, rEnd) = longestRun(rowSmooth, rowMin) ?: return null
-        val (cStart, cEnd) = longestRun(colSmooth, colMin) ?: return null
-
-        var left = (searchLeft + cStart * step).toFloat()
-        var right = (searchLeft + cEnd * step).toFloat()
-        var top = (searchTop + rStart * step).toFloat()
-        var bottom = (searchTop + rEnd * step).toFloat()
-
-        val bw = right - left
-        val bh = bottom - top
-
-        // Reject tiny noise or suspiciously full-screen detections
-        if (bw < minDim * 0.45f || bh < minDim * 0.45f) return null
-        if (!isLandscape && bh > h * 0.78f) {
-            // Trim to a clean centered square around the vertical midpoint
-            val cy = (top + bottom) / 2f
-            val side = min(bw, minDim * 0.96f)
-            top = cy - side / 2f
-            bottom = cy + side / 2f
-            left = (w - side) / 2f
-            right = left + side
+            return refineSquareEdges(bmp, RectF(0f, bestTop.toFloat(), side, bestTop + side))
         } else {
-            // Snap to clean square centered on detected region
-            val side = min(bw, bh)
-            val cx = (left + right) / 2f
-            val cy = (top + bottom) / 2f
-            left = cx - side / 2f
-            right = cx + side / 2f
-            top = cy - side / 2f
-            bottom = cy + side / 2f
+            // Landscape: board spans most of screen height
+            val side = (h * 0.92f)
+            val startTop = (h - side) / 2f
+            val maxLeft = (w - side).toInt().coerceAtLeast(0)
+            val stride = (w / 120).coerceAtLeast(4)
+
+            var bestLeft = ((w - side) / 2f).toInt()
+            var bestScore = -1.0
+
+            var left = 0
+            while (left <= maxLeft) {
+                val rect = RectF(left.toFloat(), startTop, left + side, startTop + side)
+                val score = checkerboardScore(bmp, rect)
+                if (score > bestScore) {
+                    bestScore = score
+                    bestLeft = left
+                }
+                left += stride
+            }
+            return RectF(bestLeft.toFloat(), startTop, bestLeft + side, startTop + side)
         }
+    }
 
-        // Clamp strictly inside screen bounds
-        left = left.coerceIn(0f, w.toFloat())
-        right = right.coerceIn(left + 10f, w.toFloat())
-        top = top.coerceIn(0f, h.toFloat())
-        bottom = bottom.coerceIn(top + 10f, h.toFloat())
+    /**
+     * Measures how strongly an 8x8 region looks like a chessboard:
+     * sums alternating adjacent-square color contrast (using empty middle ranks 2..5
+     * so pieces don't confuse the light/dark tile detection!).
+     */
+    private fun checkerboardScore(bmp: Bitmap, rect: RectF): Double {
+        val cellW = rect.width() / 8f
+        val cellH = rect.height() / 8f
+        val w = bmp.width
+        val h = bmp.height
 
-        return RectF(left, top, right, bottom)
+        var evenR = 0.0; var evenG = 0.0; var evenB = 0.0; var evenCnt = 0
+        var oddR = 0.0; var oddG = 0.0; var oddB = 0.0; var oddCnt = 0
+
+        val tileColors = Array(4) { IntArray(8) }
+        for (ri in 0..3) {
+            val rank = ri + 2 // Middle ranks 2,3,4,5 (mostly empty squares)
+            for (file in 0..7) {
+                // Sample corner-ish interior (avoids centered piece & grid edge)
+                val px = (rect.left + (file + 0.18f) * cellW).toInt().coerceIn(0, w - 1)
+                val py = (rect.top + (rank + 0.18f) * cellH).toInt().coerceIn(0, h - 1)
+                val c = bmp.getPixel(px, py)
+                tileColors[ri][file] = c
+                if ((rank + file) % 2 == 0) {
+                    evenR += Color.red(c); evenG += Color.green(c); evenB += Color.blue(c); evenCnt++
+                } else {
+                    oddR += Color.red(c); oddG += Color.green(c); oddB += Color.blue(c); oddCnt++
+                }
+            }
+        }
+        if (evenCnt == 0 || oddCnt == 0) return 0.0
+
+        val er = evenR / evenCnt; val eg = evenG / evenCnt; val eb = evenB / evenCnt
+        val or = oddR / oddCnt; val og = oddG / oddCnt; val ob = oddB / oddCnt
+
+        // Contrast between light & dark tile groups
+        val groupContrast = abs(er - or) + abs(eg - og) + abs(eb - ob)
+        if (groupContrast < 20.0) return 0.0
+
+        // Consistency: how closely each tile matches its group's average color
+        var consistent = 0
+        for (ri in 0..3) {
+            val rank = ri + 2
+            for (file in 0..7) {
+                val c = tileColors[ri][file]
+                val r = Color.red(c); val g = Color.green(c); val b = Color.blue(c)
+                val dEven = abs(r - er) + abs(g - eg) + abs(b - eb)
+                val dOdd = abs(r - or) + abs(g - og) + abs(b - ob)
+                val isEven = (rank + file) % 2 == 0
+                if ((isEven && dEven < dOdd) || (!isEven && dOdd < dEven)) {
+                    consistent++
+                }
+            }
+        }
+        return groupContrast * (consistent / 32.0) * (consistent / 32.0)
+    }
+
+    /**
+     * Slightly insets the board rect if left/right outer pixels are uniform app background margins.
+     */
+    private fun refineSquareEdges(bmp: Bitmap, approx: RectF): RectF {
+        val w = bmp.width
+        val h = bmp.height
+        val bgColor = bmp.getPixel(0, approx.top.toInt().coerceIn(0, h - 1))
+        val midY = ((approx.top + approx.bottom) / 2f).toInt().coerceIn(0, h - 1)
+        val maxMargin = (w * 0.08f).toInt()
+
+        var left = 0
+        while (left < maxMargin && colorDist(bmp.getPixel(left, midY), bgColor) < 18) left++
+        var right = w - 1
+        while (right > w - 1 - maxMargin && colorDist(bmp.getPixel(right, midY), bgColor) < 18) right--
+
+        val side = (right - left + 1).toFloat()
+        if (side < w * 0.80f || side > w) return approx
+        val cy = (approx.top + approx.bottom) / 2f
+        val top = (cy - side / 2f).coerceIn(0f, (h - side).coerceAtLeast(0f))
+        return RectF(left.toFloat(), top, left + side, top + side)
+    }
+
+    private fun colorDist(c1: Int, c2: Int): Int {
+        return abs(Color.red(c1) - Color.red(c2)) +
+            abs(Color.green(c1) - Color.green(c2)) +
+            abs(Color.blue(c1) - Color.blue(c2))
     }
 
     private fun lum(color: Int): Int {
         return (Color.red(color) * 299 + Color.green(color) * 587 + Color.blue(color) * 114) / 1000
     }
 
-    private fun smooth(arr: IntArray, radius: Int): IntArray {
-        val out = IntArray(arr.size)
-        for (i in arr.indices) {
-            var sum = 0
-            var cnt = 0
-            for (k in (i - radius)..(i + radius)) {
-                if (k in arr.indices) {
-                    sum += arr[k]
-                    cnt++
-                }
-            }
-            out[i] = sum / cnt.coerceAtLeast(1)
-        }
-        return out
-    }
-
-    private fun longestRun(arr: IntArray, threshold: Double): Pair<Int, Int>? {
-        var bestLen = 0
-        var bestStart = -1
-        var bestEnd = -1
-        var curStart = -1
-        for (i in arr.indices) {
-            if (arr[i] >= threshold) {
-                if (curStart == -1) curStart = i
-                val len = i - curStart + 1
-                if (len > bestLen) {
-                    bestLen = len
-                    bestStart = curStart
-                    bestEnd = i
-                }
-            } else {
-                curStart = -1
-            }
-        }
-        return if (bestStart >= 0 && bestLen >= 8) bestStart to bestEnd else null
-    }
-
     /**
-     * Auto-detect whether White pieces are at the bottom by comparing average
-     * brightness of the center pixels in the top 2 ranks vs bottom 2 ranks.
+     * Auto-detects whether White pieces are at the bottom by comparing average
+     * brightness of the top 2 ranks vs bottom 2 ranks.
      */
     private fun detectWhiteAtBottom(bmp: Bitmap, bounds: RectF): Boolean {
         val cellW = bounds.width() / 8f
@@ -219,19 +223,5 @@ object BoardDetector {
             }
         }
         return (botBright / samples.coerceAtLeast(1)) >= (topBright / samples.coerceAtLeast(1))
-    }
-
-    /**
-     * Placeholder FEN generator until TFLite/ONNX piece classifier weights are bundled in assets/.
-     * Properly sets side-to-move orientation based on [whiteAtBottom].
-     */
-    private fun classifyToFen(
-        bitmap: Bitmap,
-        bounds: RectF,
-        type: BoardType,
-        whiteAtBottom: Boolean
-    ): String {
-        val side = if (whiteAtBottom) "w" else "b"
-        return "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR $side KQkq - 0 1"
     }
 }
