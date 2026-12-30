@@ -125,7 +125,7 @@ class StockfishEngine(
                                 bestArrow = bestArrow,
                                 threatArrow = threatArrow,
                                 psychArrow = psychArrow,
-                                badgeSquare = bestArrow?.let { it.toFile to it.toRank }
+                                badgeSquare = null
                             )
                         }
                         if (res != null) onResult(res)

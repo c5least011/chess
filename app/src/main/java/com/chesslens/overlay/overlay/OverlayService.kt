@@ -70,6 +70,8 @@ class OverlayService : Service() {
     @Volatile private var lastFenAnalyzed: String = ""
     @Volatile private var lastFlipped: Boolean = false
     @Volatile private var lastAnalysis: AnalysisResult? = null
+    @Volatile private var prevBoardGrid: Array<CharArray>? = null
+    @Volatile private var lastActualMoveToScreen: Pair<Int, Int>? = null
 
     private var isExpanded = false
     private var activeTab = 0
@@ -413,6 +415,8 @@ class OverlayService : Service() {
                 lastSig = 0L
                 lastFenAnalyzed = ""
                 lastAnalysis = null
+                prevBoardGrid = null
+                lastActualMoveToScreen = null
                 highlightView.clearHighlights()
                 coachChatText.text = "Đã reset ván."
                 statusTitle.text = "Đã reset lịch sử ván"
@@ -457,6 +461,19 @@ class OverlayService : Service() {
                 lastSig = rec.boardSignature(bmp, det.boardRect)
                 val mySide = if (det.flipped) 'b' else 'w'
                 val track = tracker.update(det.board, det.conf, mySide)
+                val curGrid = track.state.board
+                val oldGrid = prevBoardGrid
+                if (oldGrid != null && track.changed) {
+                    val destBoard = findActualMoveDestination(oldGrid, curGrid, track.state.turn)
+                    if (destBoard != null) {
+                        val (br, bc) = destBoard
+                        val sr = if (det.flipped) 7 - br else br
+                        val sc = if (det.flipped) 7 - bc else bc
+                        lastActualMoveToScreen = sc to sr
+                    }
+                }
+                prevBoardGrid = Array(8) { r -> curGrid[r].clone() }
+
                 val fen = track.state.toFen(mySide)
                 if (fen != lastFenAnalyzed) {
                     lastFenAnalyzed = fen
@@ -483,9 +500,9 @@ class OverlayService : Service() {
             best = res.bestArrow,
             psych = if (config.humanPsychMode) res.psychArrow else null,
             threat = res.threatArrow,
-            badgeSq = res.badgeSquare,
+            badgeSq = lastActualMoveToScreen,
             quality = res.quality,
-            showBadge = toggleAnalyzeBadge,
+            showBadge = toggleAnalyzeBadge && lastActualMoveToScreen != null,
             showSuggestion = toggleSuggestion,
             showThreat = toggleThreat,
             drawBoardBorder = showBoardBorder
@@ -504,13 +521,48 @@ class OverlayService : Service() {
             best = res.bestArrow,
             psych = if (config.humanPsychMode) res.psychArrow else null,
             threat = res.threatArrow,
-            badgeSq = res.badgeSquare,
+            badgeSq = lastActualMoveToScreen,
             quality = res.quality,
-            showBadge = toggleAnalyzeBadge,
+            showBadge = toggleAnalyzeBadge && lastActualMoveToScreen != null,
             showSuggestion = toggleSuggestion,
             showThreat = toggleThreat,
             drawBoardBorder = showBoardBorder
         )
+    }
+
+    /**
+     * Finds the real destination square (board row, col) of the move that was just played
+     * by comparing the previous board state to the current board state.
+     * Completely independent of engine suggestion arrows.
+     */
+    private fun findActualMoveDestination(
+        oldGrid: Array<CharArray>,
+        newGrid: Array<CharArray>,
+        nextTurn: Char
+    ): Pair<Int, Int>? {
+        val movedSideIsWhite = (nextTurn == 'b')
+        val appeared = mutableListOf<Pair<Int, Int>>()
+        val changed = mutableListOf<Pair<Int, Int>>()
+        for (r in 0..7) {
+            for (c in 0..7) {
+                val o = oldGrid[r][c]
+                val n = newGrid[r][c]
+                if (o != n) {
+                    changed.add(r to c)
+                    if (n != '.') {
+                        val isWhitePiece = n in 'A'..'Z'
+                        if (isWhitePiece == movedSideIsWhite) {
+                            appeared.add(r to c)
+                        }
+                    }
+                }
+            }
+        }
+        // Prefer king destination on castling
+        val kingSq = appeared.firstOrNull { (r, c) ->
+            newGrid[r][c] == if (movedSideIsWhite) 'K' else 'k'
+        }
+        return kingSq ?: appeared.firstOrNull() ?: changed.firstOrNull { (r, c) -> newGrid[r][c] != '.' }
     }
 
     private fun switchTab(index: Int) {
