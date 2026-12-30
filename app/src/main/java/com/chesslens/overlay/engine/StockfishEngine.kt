@@ -14,13 +14,16 @@ import kotlin.concurrent.thread
 
 data class EngineConfig(
     val strengthLevel: Int = 20,       // 0..20 Stockfish Skill Level
-    val maxThinkMs: Int = 800,
+    val maxThinkMs: Int = 1500,        // Stronger default think time
     val humanPsychMode: Boolean = true
 )
 
 /**
- * Local native Stockfish ARM64 engine (from jniLibs/arm64-v8a/libstockfish.so)
- * running MultiPV=3 for best move, threat, human-psychology trap, and MoveQuality scoring.
+ * Local native Stockfish ARM64 engine (latest official release via GitHub Actions).
+ * Uses auto-detected CPU threads (4..8), Hash 128MB, MultiPV=3.
+ *
+ * Move quality is computed from REAL centipawn loss (prevWhiteEval vs newWhiteEval
+ * from the mover's perspective), preventing the BRILLIANT spam bug.
  */
 class StockfishEngine(
     context: Context,
@@ -34,10 +37,15 @@ class StockfishEngine(
     private var pendingFen: String? = null
     private var pendingConfig: EngineConfig = EngineConfig()
     private var pendingFlipped: Boolean = false
+    private var pendingMovedWasWhite: Boolean? = null
     private var activeSearch = false
     private var activeConfig: EngineConfig = EngineConfig()
     private var activeFlipped: Boolean = false
-    private var lastEvalCp: Int? = null
+    private var activeTurnIsWhite: Boolean = true
+    private var activeMovedWasWhite: Boolean? = null
+
+    // Always normalized to WHITE's perspective (+ = White better, - = Black better)
+    private var lastWhiteEvalCp: Int? = null
     private val pvMap = mutableMapOf<Int, Pair<Int, List<String>>>()
     private var activeMate: Int? = null
 
@@ -58,21 +66,25 @@ class StockfishEngine(
                         val fenToRun: String?
                         val cfg: EngineConfig
                         val flp: Boolean
+                        val movedW: Boolean?
                         synchronized(lock) {
                             fenToRun = pendingFen
                             cfg = pendingConfig
                             flp = pendingFlipped
+                            movedW = pendingMovedWasWhite
                             pendingFen = null
                             activeSearch = (fenToRun != null)
                             activeConfig = cfg
                             activeFlipped = flp
+                            activeMovedWasWhite = movedW
+                            activeTurnIsWhite = fenToRun?.split(" ")?.getOrNull(1) != "b"
                             pvMap.clear()
                             activeMate = null
                         }
                         if (fenToRun != null) {
                             send("setoption name Skill Level value ${cfg.strengthLevel.coerceIn(0, 20)}")
                             send("position fen $fenToRun")
-                            send("go movetime ${cfg.maxThinkMs.coerceIn(100, 10000)}")
+                            send("go movetime ${cfg.maxThinkMs.coerceIn(200, 10000)}")
                         }
                     } else if (line.startsWith("info ") && line.contains(" pv ")) {
                         synchronized(lock) {
@@ -95,17 +107,32 @@ class StockfishEngine(
 
                             val pv1 = pvMap[1]
                             val pv2 = pvMap[2]
-                            val evalCp = pv1?.first ?: 0
-                            val pvGap = if (pv2 != null) evalCp - pv2.first else 999
+                            val rawEvalCp = pv1?.first ?: 0
+                            val pvGap = if (pv2 != null) rawEvalCp - pv2.first else 0
                             val threat = pv1?.second?.getOrNull(1) ?: ""
                             val psych = if (activeConfig.humanPsychMode && pv2 != null && pvGap <= 35) {
                                 pv2.second.firstOrNull() ?: ""
                             } else ""
 
-                            val prev = lastEvalCp
-                            val delta = if (prev != null) evalCp - prev else 0
-                            lastEvalCp = evalCp
-                            val quality = classifyMove(delta, pvGap, psych.isNotBlank(), prev == null)
+                            // Convert to White's perspective to prevent sign-flip errors
+                            val currWhiteCp = if (activeTurnIsWhite) rawEvalCp else -rawEvalCp
+                            val prevWhiteCp = lastWhiteEvalCp
+                            lastWhiteEvalCp = currWhiteCp
+
+                            // Compute real centipawn loss for the side that JUST moved
+                            val movedW = activeMovedWasWhite
+                            val deltaCpForMover = if (prevWhiteCp != null && movedW != null) {
+                                if (movedW) currWhiteCp - prevWhiteCp else prevWhiteCp - currWhiteCp
+                            } else 0
+                            val cpLoss = (-deltaCpForMover).coerceAtLeast(0)
+                            val moverEval = if (movedW == null || movedW == activeTurnIsWhite) rawEvalCp else -rawEvalCp
+
+                            val quality = classifyMove(
+                                cpLoss = cpLoss,
+                                pvGap = pvGap,
+                                moverEval = moverEval,
+                                hasMove = (prevWhiteCp != null && movedW != null)
+                            )
 
                             val bestArrow = parseUci(best, ArrowKind.BEST_MOVE, activeFlipped)
                             val threatArrow = parseUci(threat, ArrowKind.THREAT, activeFlipped)
@@ -117,9 +144,9 @@ class StockfishEngine(
                                 bestMoveUci = best,
                                 threatUci = threat,
                                 psychMoveUci = psych,
-                                evalCp = evalCp,
-                                prevEvalCp = prev,
-                                deltaCp = delta,
+                                evalCp = rawEvalCp,
+                                prevEvalCp = prevWhiteCp,
+                                deltaCp = deltaCpForMover,
                                 mateIn = activeMate,
                                 quality = quality,
                                 bestArrow = bestArrow,
@@ -133,9 +160,11 @@ class StockfishEngine(
                 }
             }
         }
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
         send("uci")
-        send("setoption name Threads value 4")
-        send("setoption name Hash value 64")
+        send("setoption name Threads value $threads")
+        send("setoption name Hash value 128")
+        send("setoption name Move Overhead value 30")
         send("setoption name MultiPV value 3")
         send("isready")
     }
@@ -149,11 +178,12 @@ class StockfishEngine(
         }
     }
 
-    fun analyze(fen: String, config: EngineConfig, flipped: Boolean) {
+    fun analyze(fen: String, config: EngineConfig, flipped: Boolean, movedWasWhite: Boolean? = null) {
         synchronized(lock) {
             pendingFen = fen
             pendingConfig = config
             pendingFlipped = flipped
+            pendingMovedWasWhite = movedWasWhite
             activeSearch = false
         }
         send("stop")
@@ -162,26 +192,31 @@ class StockfishEngine(
 
     fun resetEvalHistory() {
         synchronized(lock) {
-            lastEvalCp = null
+            lastWhiteEvalCp = null
         }
     }
 
+    /**
+     * Chess.com-style centipawn-loss classification:
+     * - BRILLIANT (!!) is genuinely rare: near-zero loss, huge gap over 2nd best, and strong winning position.
+     * - GREAT (!): near-zero loss and only good move in a sharp spot.
+     * - Never awards BRILLIANT just because the opponent blundered!
+     */
     private fun classifyMove(
-        deltaCp: Int,
+        cpLoss: Int,
         pvGap: Int,
-        isPsychCandidate: Boolean,
-        isFirstRead: Boolean
+        moverEval: Int,
+        hasMove: Boolean
     ): MoveQuality {
-        if (isFirstRead) return MoveQuality.BEST
+        if (!hasMove) return MoveQuality.BEST
         return when {
-            deltaCp >= 250 && pvGap >= 150 -> MoveQuality.BRILLIANT
-            deltaCp >= 120 && pvGap >= 100 -> MoveQuality.GREAT
-            deltaCp >= -15 -> MoveQuality.BEST
-            deltaCp >= -45 -> MoveQuality.GOOD
-            isPsychCandidate && deltaCp >= -80 -> MoveQuality.INTERESTING
-            deltaCp >= -100 -> MoveQuality.INACCURACY
-            deltaCp >= -200 -> MoveQuality.MISTAKE
-            deltaCp >= -320 -> MoveQuality.MISS
+            cpLoss <= 5 && pvGap >= 260 && moverEval in 180..1200 -> MoveQuality.BRILLIANT
+            cpLoss <= 12 && pvGap >= 160 -> MoveQuality.GREAT
+            cpLoss <= 18 -> MoveQuality.BEST
+            cpLoss <= 50 -> MoveQuality.GOOD
+            cpLoss <= 105 -> MoveQuality.INACCURACY
+            cpLoss <= 210 -> MoveQuality.MISTAKE
+            cpLoss <= 340 -> MoveQuality.MISS
             else -> MoveQuality.BLUNDER
         }
     }

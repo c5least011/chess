@@ -79,6 +79,9 @@ class OverlayService : Service() {
     @Volatile private var lastMoveWasBook: Boolean = false
     @Volatile private var mySquareBadge: SquareBadge? = null
     @Volatile private var oppSquareBadge: SquareBadge? = null
+    @Volatile private var myLastComment: String = ""
+    @Volatile private var oppLastComment: String = ""
+    @Volatile private var lastMovedIsWhite: Boolean? = null
     @Volatile private var lastMoveCtx: MoveContext = MoveContext()
     @Volatile private var geminiApiKey: String = ""
     @Volatile private var useAiCommentary: Boolean = false
@@ -86,7 +89,7 @@ class OverlayService : Service() {
     private var isExpanded = false
     private var activeTab = 0
     private val strengthSteps = listOf(5, 10, 15, 20)
-    private val timeStepsMs = listOf(400, 800, 1500, 3000)
+    private val timeStepsMs = listOf(800, 1500, 3000, 5000)
     private var strengthIdx = 3
     private var timeIdx = 1
 
@@ -205,7 +208,7 @@ class OverlayService : Service() {
             textSize = 11f
             setTextColor(Color.WHITE)
             maxWidth = dp(220)
-            maxLines = 3
+            maxLines = 4
         }
         coachChatBox.addView(coachIcon)
         coachChatBox.addView(coachChatText)
@@ -429,6 +432,9 @@ class OverlayService : Service() {
                 OpeningBook.reset()
                 mySquareBadge = null
                 oppSquareBadge = null
+                myLastComment = ""
+                oppLastComment = ""
+                lastMovedIsWhite = null
                 lastMoveWasBook = false
                 engine?.resetEvalHistory()
                 lastSig = 0L
@@ -512,6 +518,7 @@ class OverlayService : Service() {
                         lastMoveCtx = moveInfo.second
                         val movedPieceChar = moveInfo.second.movedPiece
                         val movedIsWhite = movedPieceChar in 'A'..'Z'
+                        lastMovedIsWhite = movedIsWhite
                         lastMovedWasMine = (movedIsWhite == (mySide == 'w'))
                         lastMoveWasBook = OpeningBook.recordAndIsBook(moveInfo.second.lastMoveUci)
                     }
@@ -525,7 +532,7 @@ class OverlayService : Service() {
                     mainHandler.post {
                         sideInfoView.text = "Phe: $sideLabel • Track: ${track.mode} • ${det.pieceCount} quân"
                     }
-                    engine?.analyze(fen, config, det.flipped)
+                    engine?.analyze(fen, config, det.flipped, lastMovedIsWhite)
                 }
             }
             bmp.recycle()
@@ -548,11 +555,20 @@ class OverlayService : Service() {
         statusTitle.text = "${effectiveQuality.label} (${"%.2f".format(res.evalCp / 100.0)})"
         val ctxSnapshot = lastMoveCtx.copy(fen = lastFenAnalyzed)
         val localMsg = CommentaryGenerator.buildSmartLocal(effectiveRes, ctxSnapshot)
-        coachChatText.text = localMsg
-        if (useAiCommentary && geminiApiKey.isNotBlank() && toggleCommentary && !lastMoveWasBook) {
+        val isMine = lastMovedWasMine
+        if (sq != null) {
+            if (isMine) myLastComment = localMsg else oppLastComment = localMsg
+        } else if (myLastComment.isEmpty() && oppLastComment.isEmpty()) {
+            myLastComment = localMsg
+        }
+        coachChatText.text = formatDualComment()
+        if (useAiCommentary && geminiApiKey.isNotBlank() && toggleCommentary && !lastMoveWasBook && sq != null) {
             thread(isDaemon = true) {
                 val aiMsg = CommentaryGenerator.buildWithOptionalAi(effectiveRes, ctxSnapshot, geminiApiKey)
-                mainHandler.post { coachChatText.text = aiMsg }
+                mainHandler.post {
+                    if (isMine) myLastComment = aiMsg else oppLastComment = aiMsg
+                    coachChatText.text = formatDualComment()
+                }
             }
         }
 
@@ -644,6 +660,13 @@ class OverlayService : Service() {
             isCenterMove = isCenter,
             fen = fen
         )
+    }
+
+    private fun formatDualComment(): String {
+        val parts = mutableListOf<String>()
+        if (myLastComment.isNotBlank()) parts.add("Ta: $myLastComment")
+        if (oppLastComment.isNotBlank()) parts.add("Địch: $oppLastComment")
+        return if (parts.isEmpty()) "Mở bàn cờ để phân tích." else parts.joinToString("\n")
     }
 
     private fun switchTab(index: Int) {
