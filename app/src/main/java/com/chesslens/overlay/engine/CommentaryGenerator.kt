@@ -30,6 +30,8 @@ object CommentaryGenerator {
         else -> "quân"
     }
 
+    private fun clip36(s: String): String = s.trim().let { if (it.length <= 36) it else it.take(36).trimEnd() }
+
     fun buildSmartLocal(res: AnalysisResult, ctx: MoveContext): String {
         val mv = ctx.lastMoveUci
         val pName = pieceName(ctx.movedPiece)
@@ -43,23 +45,23 @@ object CommentaryGenerator {
 
         // Mate cases first
         if (res.mateIn != null) {
-            return if (res.mateIn > 0) {
+            return clip36(if (res.mateIn > 0) {
                 "Sát cục! Chiếu hết sau ${res.mateIn} nước — tiếp tục với ${res.bestMoveUci}."
             } else {
-                "Nguy kịch! Có thể bị chiếu hết sau ${-res.mateIn} nước.$betterNote"
-            }
+                "Nguy cơ chiếu hết sau ${-res.mateIn} nước"
+            })
         }
 
         // Special moves
         if (ctx.isCastle) {
-            return "Nhập thành giữ Vua an toàn, kích hoạt Xe.$threatNote"
+            return clip36("Nhập thành an toàn, mở Xe")
         }
         if (ctx.isPromotion) {
-            return "Phong cấp tạo ưu thế áp đảo! (${"%.1f".format(res.evalCp / 100.0)})"
+            return clip36("Phong cấp ưu thế (${"%+.1f".format(res.evalCp / 100.0)})")
         }
 
         // Quality + tactical context
-        return when (res.quality) {
+        val out = when (res.quality) {
             MoveQuality.BOOK -> "Nước đi khai cuộc theo sách giáo khoa ($mv)."
             MoveQuality.BRILLIANT -> {
                 if (capName != null) "Đòn ${pName} ăn $capName quá đỉnh, mở toang thế trận!"
@@ -99,6 +101,7 @@ object CommentaryGenerator {
                 }
             }
         }
+        return clip36(out)
     }
 
     /**
@@ -118,7 +121,7 @@ object CommentaryGenerator {
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             }
             val prompt = buildString {
-                append("Bình luận 1-2 câu tiếng Việt súc tích (<= 28 từ), nêu rõ ý tưởng chiến thuật, lý do tốt/xấu và mối đe doạ chính. ")
+                append("Bình luận tiếng Việt cực ngắn gọn dưới 36 kí tự, súc tích, không ghi chữ Ta hay Địch. ")
                 append("Không ghi số eval dài dòng. ")
                 append("FEN: ${ctx.fen}. ")
                 if (ctx.lastMoveUci.isNotBlank()) append("Vừa đi: ${ctx.lastMoveUci} (${res.quality.label}). ")
@@ -146,10 +149,69 @@ object CommentaryGenerator {
                     .getJSONObject(0)
                     .getString("text")
                     .trim()
-                if (text.isNotBlank()) text else local
+                if (text.isNotBlank()) text.take(36).trim() else local.take(36).trim()
             } else local
         } catch (_: Exception) {
             local
+        }
+    }
+
+    /**
+     * Ultra-low-token AI opponent psychology prediction using Gemini Flash Lite (~40 tokens).
+     * Returns Pair(uciMove, shortReason) predicting the opponent's most likely human response/trap.
+     */
+    fun predictOpponentPsychAi(
+        fen: String,
+        bestMove: String,
+        oppReply: String,
+        apiKey: String
+    ): Pair<String, String>? {
+        if (apiKey.isBlank() || fen.isBlank()) return null
+        return try {
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-lite:generateContent?key=$apiKey")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 3000
+                readTimeout = 4000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+            val prompt = "FEN:$fen Best:$bestMove OppSF:$oppReply. Đoán 1 nước đối thủ dễ đi theo tâm lí người (ưu tiên nước tự nhiên hoặc dễ sập bẫy). Trả ONLY JSON: {\"m\":\"uci4\",\"r\":\"<=8 từ\"}"
+            val body = JSONObject().apply {
+                put("contents", JSONArray().put(
+                    JSONObject().put("parts", JSONArray().put(
+                        JSONObject().put("text", prompt)
+                    ))
+                ))
+                put("generationConfig", JSONObject().apply {
+                    put("maxOutputTokens", 48)
+                    put("temperature", 0.3)
+                })
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+            if (conn.responseCode in 200..299) {
+                val resp = conn.inputStream.bufferedReader().use { it.readText() }
+                val raw = JSONObject(resp)
+                    .getJSONArray("candidates")
+                    .getJSONObject(0)
+                    .getJSONObject("content")
+                    .getJSONArray("parts")
+                    .getJSONObject(0)
+                    .getString("text")
+                    .trim()
+                val start = raw.indexOf('{')
+                val end = raw.lastIndexOf('}')
+                if (start in 0 until end) {
+                    val obj = JSONObject(raw.substring(start, end + 1))
+                    val m = obj.optString("m", "").trim().lowercase()
+                    val r = obj.optString("r", "").trim()
+                    if (m.length >= 4 && m[0] in 'a'..'h' && m[1] in '1'..'8' && m[2] in 'a'..'h' && m[3] in '1'..'8') {
+                        m.take(4) to r
+                    } else null
+                } else null
+            } else null
+        } catch (_: Exception) {
+            null
         }
     }
 }

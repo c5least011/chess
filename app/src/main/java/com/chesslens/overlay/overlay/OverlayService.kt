@@ -32,6 +32,8 @@ import com.chesslens.overlay.engine.MoveContext
 import com.chesslens.overlay.engine.EngineConfig
 import com.chesslens.overlay.engine.StockfishEngine
 import com.chesslens.overlay.model.AnalysisResult
+import com.chesslens.overlay.model.ArrowKind
+import com.chesslens.overlay.model.MoveArrow
 import com.chesslens.overlay.model.MoveQuality
 import com.chesslens.overlay.vision.BoardRecognizer
 import kotlin.concurrent.thread
@@ -103,7 +105,25 @@ class OverlayService : Service() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val prefs = getSharedPreferences("chesslens_prefs", MODE_PRIVATE)
         geminiApiKey = prefs.getString("gemini_api_key", "")?.trim().orEmpty()
-        useAiCommentary = geminiApiKey.isNotBlank()
+        strengthIdx = prefs.getInt("strength_idx", 3).coerceIn(0, strengthSteps.lastIndex)
+        timeIdx = prefs.getInt("time_idx", 1).coerceIn(0, timeStepsMs.lastIndex)
+        config = EngineConfig(
+            strengthLevel = strengthSteps[strengthIdx],
+            maxThinkMs = timeStepsMs[timeIdx],
+            humanPsychMode = prefs.getBoolean("human_psych_mode", true)
+        )
+        showBoardBorder = prefs.getBoolean("show_board_border", false)
+        forceFlipped = when (prefs.getInt("force_flipped", -1)) {
+            0 -> false
+            1 -> true
+            else -> null
+        }
+        toggleAnalyzeBadge = prefs.getBoolean("toggle_analyze", true)
+        toggleSuggestion = prefs.getBoolean("toggle_suggestion", true)
+        toggleThreat = prefs.getBoolean("toggle_threat", true)
+        toggleCommentary = prefs.getBoolean("toggle_commentary", true)
+        isObserving = prefs.getBoolean("is_observing", true)
+        useAiCommentary = prefs.getBoolean("use_ai_commentary", geminiApiKey.isNotBlank()) && geminiApiKey.isNotBlank()
 
         setupHighlightLayer()
         setupFloatingPanel()
@@ -208,7 +228,7 @@ class OverlayService : Service() {
             textSize = 11f
             setTextColor(Color.WHITE)
             maxWidth = dp(220)
-            maxLines = 4
+            maxLines = 2
         }
         coachChatBox.addView(coachIcon)
         coachChatBox.addView(coachChatText)
@@ -350,10 +370,12 @@ class OverlayService : Service() {
         root.addView(makeActionRow(
             toggleChip("Analyze", toggleAnalyzeBadge, Color.rgb(0, 150, 136)) { _, on ->
                 toggleAnalyzeBadge = on
+                saveSettings()
                 refreshOverlayFlags()
             },
             toggleChip("Bình luận", toggleCommentary, Color.rgb(86, 98, 246)) { _, on ->
                 toggleCommentary = on
+                saveSettings()
                 coachChatBox.visibility = if (on) View.VISIBLE else View.GONE
             }
         ))
@@ -361,10 +383,12 @@ class OverlayService : Service() {
         root.addView(makeActionRow(
             toggleChip("Gợi ý", toggleSuggestion, Color.rgb(46, 160, 67)) { _, on ->
                 toggleSuggestion = on
+                saveSettings()
                 refreshOverlayFlags()
             },
             toggleChip("Đe doạ", toggleThreat, Color.rgb(218, 54, 51)) { _, on ->
                 toggleThreat = on
+                saveSettings()
                 refreshOverlayFlags()
             }
         ))
@@ -372,6 +396,7 @@ class OverlayService : Service() {
         root.addView(makeActionRow(
             toggleChip("Quan sát", isObserving, Color.rgb(0, 168, 107)) { _, on ->
                 isObserving = on
+                saveSettings()
             },
             chipBtn("Xoá highlight", Color.rgb(92, 60, 60)) {
                 mySquareBadge = null
@@ -392,28 +417,32 @@ class OverlayService : Service() {
                 strengthIdx = (strengthIdx + 1) % strengthSteps.size
                 config = config.copy(strengthLevel = strengthSteps[strengthIdx])
                 b.text = "Sức mạnh: ${config.strengthLevel}"
+                saveSettings()
                 lastFenAnalyzed = ""
             },
             chipBtn("Time: ${config.maxThinkMs}ms", Color.rgb(52, 58, 72)) { b ->
                 timeIdx = (timeIdx + 1) % timeStepsMs.size
                 config = config.copy(maxThinkMs = timeStepsMs[timeIdx])
                 b.text = "Time: ${config.maxThinkMs}ms"
+                saveSettings()
             }
         ))
 
         root.addView(makeActionRow(
             toggleChip("Tâm lí", config.humanPsychMode, Color.rgb(180, 130, 30)) { _, on ->
                 config = config.copy(humanPsychMode = on)
+                saveSettings()
                 refreshOverlayFlags()
             },
             toggleChip("Khung bàn", showBoardBorder, Color.rgb(0, 140, 120)) { _, on ->
                 showBoardBorder = on
+                saveSettings()
                 refreshOverlayFlags()
             }
         ))
 
         root.addView(makeActionRow(
-            chipBtn("Phe: Auto", Color.rgb(52, 58, 72)) { b ->
+            chipBtn(when (forceFlipped) { null -> "Phe: Auto"; false -> "Phe: Trắng"; true -> "Phe: Đen" }, Color.rgb(52, 58, 72)) { b ->
                 forceFlipped = when (forceFlipped) {
                     null -> false
                     false -> true
@@ -424,6 +453,7 @@ class OverlayService : Service() {
                     false -> "Phe: Trắng"
                     true -> "Phe: Đen"
                 }
+                saveSettings()
                 lastSig = 0L
                 lastFenAnalyzed = ""
             },
@@ -459,6 +489,7 @@ class OverlayService : Service() {
                     setChipColor(b, Color.rgb(92, 60, 60))
                 } else {
                     useAiCommentary = on
+                    saveSettings()
                 }
             },
             chipBtn("Reload Key", Color.rgb(52, 58, 72)) { b ->
@@ -555,20 +586,41 @@ class OverlayService : Service() {
         updateQualityIcon(effectiveQuality.drawableName)
         statusTitle.text = "${effectiveQuality.label} (${"%.2f".format(res.evalCp / 100.0)})"
         val ctxSnapshot = lastMoveCtx.copy(fen = lastFenAnalyzed)
-        val localMsg = CommentaryGenerator.buildSmartLocal(effectiveRes, ctxSnapshot)
         val isMine = lastMovedWasMine
-        if (sq != null) {
-            if (isMine) myLastComment = localMsg else oppLastComment = localMsg
-        } else if (myLastComment.isEmpty() && oppLastComment.isEmpty()) {
+        // Commentary strictly for OUR side only, raw text <= 36 chars, no "Ta:"/"Địch:" prefix
+        if (sq != null && isMine) {
+            val localMsg = CommentaryGenerator.buildSmartLocal(effectiveRes, ctxSnapshot).take(36)
             myLastComment = localMsg
+            coachChatText.text = localMsg
+            if (useAiCommentary && geminiApiKey.isNotBlank() && toggleCommentary && !lastMoveWasBook) {
+                thread(isDaemon = true) {
+                    val aiMsg = CommentaryGenerator.buildWithOptionalAi(effectiveRes, ctxSnapshot, geminiApiKey).take(36)
+                    mainHandler.post {
+                        myLastComment = aiMsg
+                        coachChatText.text = aiMsg
+                    }
+                }
+            }
         }
-        coachChatText.text = formatDualComment()
-        if (useAiCommentary && geminiApiKey.isNotBlank() && toggleCommentary && !lastMoveWasBook && sq != null) {
+        // Lightweight low-token AI opponent psychology prediction (~40 tokens) -> draws amber arrow
+        if (config.humanPsychMode && geminiApiKey.isNotBlank()) {
+            val fenSnap = lastFenAnalyzed
+            val flpSnap = lastFlipped
             thread(isDaemon = true) {
-                val aiMsg = CommentaryGenerator.buildWithOptionalAi(effectiveRes, ctxSnapshot, geminiApiKey)
-                mainHandler.post {
-                    if (isMine) myLastComment = aiMsg else oppLastComment = aiMsg
-                    coachChatText.text = formatDualComment()
+                val pred = CommentaryGenerator.predictOpponentPsychAi(fenSnap, res.bestMoveUci, res.threatUci, geminiApiKey)
+                if (pred != null) {
+                    val (mUci, _) = pred
+                    val ff = mUci[0] - 'a'; val fr = mUci[1] - '1'
+                    val tf = mUci[2] - 'a'; val tr = mUci[3] - '1'
+                    val arrow = if (!flpSnap) {
+                        MoveArrow(ff, 7 - fr, tf, 7 - tr, ArrowKind.PSYCH_TRAP)
+                    } else {
+                        MoveArrow(7 - ff, fr, 7 - tf, tr, ArrowKind.PSYCH_TRAP)
+                    }
+                    mainHandler.post {
+                        lastAnalysis = lastAnalysis?.copy(psychArrow = arrow, psychMoveUci = mUci)
+                        refreshOverlayFlags()
+                    }
                 }
             }
         }
@@ -663,6 +715,22 @@ class OverlayService : Service() {
             isCenterMove = isCenter,
             fen = fen
         )
+    }
+
+    private fun saveSettings() {
+        getSharedPreferences("chesslens_prefs", MODE_PRIVATE).edit()
+            .putInt("strength_idx", strengthIdx)
+            .putInt("time_idx", timeIdx)
+            .putBoolean("human_psych_mode", config.humanPsychMode)
+            .putBoolean("show_board_border", showBoardBorder)
+            .putInt("force_flipped", when (forceFlipped) { false -> 0; true -> 1; null -> -1 })
+            .putBoolean("toggle_analyze", toggleAnalyzeBadge)
+            .putBoolean("toggle_suggestion", toggleSuggestion)
+            .putBoolean("toggle_threat", toggleThreat)
+            .putBoolean("toggle_commentary", toggleCommentary)
+            .putBoolean("is_observing", isObserving)
+            .putBoolean("use_ai_commentary", useAiCommentary)
+            .apply()
     }
 
     private fun formatDualComment(): String {
