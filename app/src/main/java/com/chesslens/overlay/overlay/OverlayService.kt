@@ -26,11 +26,13 @@ import android.widget.TextView
 import android.widget.ViewFlipper
 import androidx.core.app.NotificationCompat
 import com.chesslens.overlay.chess.GameTracker
+import com.chesslens.overlay.chess.OpeningBook
 import com.chesslens.overlay.engine.CommentaryGenerator
 import com.chesslens.overlay.engine.MoveContext
 import com.chesslens.overlay.engine.EngineConfig
 import com.chesslens.overlay.engine.StockfishEngine
 import com.chesslens.overlay.model.AnalysisResult
+import com.chesslens.overlay.model.MoveQuality
 import com.chesslens.overlay.vision.BoardRecognizer
 import kotlin.concurrent.thread
 import kotlin.math.abs
@@ -73,6 +75,10 @@ class OverlayService : Service() {
     @Volatile private var lastAnalysis: AnalysisResult? = null
     @Volatile private var prevBoardGrid: Array<CharArray>? = null
     @Volatile private var lastActualMoveToScreen: Pair<Int, Int>? = null
+    @Volatile private var lastMovedWasMine: Boolean = true
+    @Volatile private var lastMoveWasBook: Boolean = false
+    @Volatile private var mySquareBadge: SquareBadge? = null
+    @Volatile private var oppSquareBadge: SquareBadge? = null
     @Volatile private var lastMoveCtx: MoveContext = MoveContext()
     @Volatile private var geminiApiKey: String = ""
     @Volatile private var useAiCommentary: Boolean = false
@@ -365,6 +371,8 @@ class OverlayService : Service() {
                 isObserving = on
             },
             chipBtn("Xoá highlight", Color.rgb(92, 60, 60)) {
+                mySquareBadge = null
+                oppSquareBadge = null
                 highlightView.clearHighlights()
                 statusTitle.text = "Đã xoá highlight"
             }
@@ -418,6 +426,10 @@ class OverlayService : Service() {
             },
             chipBtn("Reset ván", Color.rgb(75, 58, 58)) {
                 tracker.reset()
+                OpeningBook.reset()
+                mySquareBadge = null
+                oppSquareBadge = null
+                lastMoveWasBook = false
                 engine?.resetEvalHistory()
                 lastSig = 0L
                 lastFenAnalyzed = ""
@@ -498,6 +510,10 @@ class OverlayService : Service() {
                         val sc = if (det.flipped) 7 - bc else bc
                         lastActualMoveToScreen = sc to sr
                         lastMoveCtx = moveInfo.second
+                        val movedPieceChar = moveInfo.second.movedPiece
+                        val movedIsWhite = movedPieceChar in 'A'..'Z'
+                        lastMovedWasMine = (movedIsWhite == (mySide == 'w'))
+                        lastMoveWasBook = OpeningBook.recordAndIsBook(moveInfo.second.lastMoveUci)
                     }
                 }
                 prevBoardGrid = Array(8) { r -> curGrid[r].clone() }
@@ -519,14 +535,23 @@ class OverlayService : Service() {
 
     private fun renderAnalysis(res: AnalysisResult) {
         val rect = lastRect ?: return
-        updateQualityIcon(res.quality.drawableName)
-        statusTitle.text = "${res.quality.label} (${"%.2f".format(res.evalCp / 100.0)})"
+        val effectiveQuality = if (lastMoveWasBook) MoveQuality.BOOK else res.quality
+        val effectiveRes = res.copy(quality = effectiveQuality)
+
+        val sq = lastActualMoveToScreen
+        if (sq != null) {
+            val badge = SquareBadge(sq, effectiveQuality)
+            if (lastMovedWasMine) mySquareBadge = badge else oppSquareBadge = badge
+        }
+
+        updateQualityIcon(effectiveQuality.drawableName)
+        statusTitle.text = "${effectiveQuality.label} (${"%.2f".format(res.evalCp / 100.0)})"
         val ctxSnapshot = lastMoveCtx.copy(fen = lastFenAnalyzed)
-        val localMsg = CommentaryGenerator.buildSmartLocal(res, ctxSnapshot)
+        val localMsg = CommentaryGenerator.buildSmartLocal(effectiveRes, ctxSnapshot)
         coachChatText.text = localMsg
-        if (useAiCommentary && geminiApiKey.isNotBlank() && toggleCommentary) {
+        if (useAiCommentary && geminiApiKey.isNotBlank() && toggleCommentary && !lastMoveWasBook) {
             thread(isDaemon = true) {
-                val aiMsg = CommentaryGenerator.buildWithOptionalAi(res, ctxSnapshot, geminiApiKey)
+                val aiMsg = CommentaryGenerator.buildWithOptionalAi(effectiveRes, ctxSnapshot, geminiApiKey)
                 mainHandler.post { coachChatText.text = aiMsg }
             }
         }
@@ -536,9 +561,9 @@ class OverlayService : Service() {
             best = res.bestArrow,
             psych = if (config.humanPsychMode) res.psychArrow else null,
             threat = res.threatArrow,
-            badgeSq = lastActualMoveToScreen,
-            quality = res.quality,
-            showBadge = toggleAnalyzeBadge && lastActualMoveToScreen != null,
+            mySquareBadge = mySquareBadge,
+            oppSquareBadge = oppSquareBadge,
+            showBadge = toggleAnalyzeBadge && (mySquareBadge != null || oppSquareBadge != null),
             showSuggestion = toggleSuggestion,
             showThreat = toggleThreat,
             drawBoardBorder = showBoardBorder
@@ -557,9 +582,9 @@ class OverlayService : Service() {
             best = res.bestArrow,
             psych = if (config.humanPsychMode) res.psychArrow else null,
             threat = res.threatArrow,
-            badgeSq = lastActualMoveToScreen,
-            quality = res.quality,
-            showBadge = toggleAnalyzeBadge && lastActualMoveToScreen != null,
+            mySquareBadge = mySquareBadge,
+            oppSquareBadge = oppSquareBadge,
+            showBadge = toggleAnalyzeBadge && (mySquareBadge != null || oppSquareBadge != null),
             showSuggestion = toggleSuggestion,
             showThreat = toggleThreat,
             drawBoardBorder = showBoardBorder

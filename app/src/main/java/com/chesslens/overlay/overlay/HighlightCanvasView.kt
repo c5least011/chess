@@ -16,14 +16,18 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 
+data class SquareBadge(val square: Pair<Int, Int>, val quality: MoveQuality)
+
 class HighlightCanvasView(context: Context) : View(context) {
 
     private var boardBounds: RectF? = null
     private var bestArrow: MoveArrow? = null
     private var threatArrow: MoveArrow? = null
     private var psychArrow: MoveArrow? = null
-    private var badgeSquare: Pair<Int, Int>? = null
-    private var badgeQuality: MoveQuality? = null
+
+    // Persistent per-side badges: kept on screen until that side makes its NEXT move
+    private var myBadge: SquareBadge? = null
+    private var oppBadge: SquareBadge? = null
     private var showBorder = false
 
     private var flagShowBadge = true
@@ -74,8 +78,8 @@ class HighlightCanvasView(context: Context) : View(context) {
         best: MoveArrow?,
         psych: MoveArrow?,
         threat: MoveArrow?,
-        badgeSq: Pair<Int, Int>?,
-        quality: MoveQuality?,
+        mySquareBadge: SquareBadge?,
+        oppSquareBadge: SquareBadge?,
         showBadge: Boolean,
         showSuggestion: Boolean,
         showThreat: Boolean,
@@ -85,8 +89,8 @@ class HighlightCanvasView(context: Context) : View(context) {
         bestArrow = best
         psychArrow = psych
         threatArrow = threat
-        badgeSquare = badgeSq
-        badgeQuality = quality
+        myBadge = mySquareBadge
+        oppBadge = oppSquareBadge
         flagShowBadge = showBadge
         flagShowSuggestion = showSuggestion
         flagShowThreat = showThreat
@@ -105,8 +109,8 @@ class HighlightCanvasView(context: Context) : View(context) {
         bestArrow = null
         threatArrow = null
         psychArrow = null
-        badgeSquare = null
-        badgeQuality = null
+        myBadge = null
+        oppBadge = null
         boardBounds = null
         postInvalidate()
     }
@@ -122,6 +126,15 @@ class HighlightCanvasView(context: Context) : View(context) {
         canvas.drawRect(sqRect, strokePaint(color, borderAlpha))
     }
 
+    private fun drawBadgeIcon(canvas: Canvas, rect: RectF, cellW: Float, cellH: Float, badge: SquareBadge) {
+        val sq = badge.square
+        val bmp = getBadgeBitmap(badge.quality) ?: return
+        val badgeSize = (cellW * 0.44f).coerceIn(28f, 68f)
+        val bx = rect.left + (sq.first + 1f) * cellW - badgeSize * 0.85f
+        val by = rect.top + sq.second * cellH - badgeSize * 0.15f
+        canvas.drawBitmap(bmp, null, RectF(bx, by, bx + badgeSize, by + badgeSize), null)
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val rect = boardBounds ?: return
@@ -130,6 +143,7 @@ class HighlightCanvasView(context: Context) : View(context) {
         val cellW = rect.width() / 8f
         val cellH = rect.height() / 8f
 
+        // 1. Suggestion & Threat square tints
         if (flagShowSuggestion) {
             bestArrow?.let {
                 val c = Color.rgb(0, 210, 90)
@@ -147,14 +161,18 @@ class HighlightCanvasView(context: Context) : View(context) {
                 tintSquare(canvas, squareRect(rect, cellW, cellH, it.toFile, it.toRank), c, 70, 190)
             }
         }
+
+        // 2. Persistent per-side Analyze square tints (both my move and opponent move stay visible!)
         if (flagShowBadge) {
-            val sq = badgeSquare
-            val q = badgeQuality
-            if (sq != null && q != null) {
-                tintSquare(canvas, squareRect(rect, cellW, cellH, sq.first, sq.second), q.colorInt, 90, 225)
+            oppBadge?.let {
+                tintSquare(canvas, squareRect(rect, cellW, cellH, it.square.first, it.square.second), it.quality.colorInt, 90, 225)
+            }
+            myBadge?.let {
+                tintSquare(canvas, squareRect(rect, cellW, cellH, it.square.first, it.square.second), it.quality.colorInt, 95, 235)
             }
         }
 
+        // 3. Arrows
         if (flagShowSuggestion) {
             bestArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, bestPaint) }
             psychArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, psychPaint) }
@@ -163,18 +181,10 @@ class HighlightCanvasView(context: Context) : View(context) {
             threatArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, threatPaint) }
         }
 
+        // 4. Persistent per-side icon badges on square corners
         if (flagShowBadge) {
-            val sq = badgeSquare
-            val q = badgeQuality
-            if (sq != null && q != null) {
-                val bmp = getBadgeBitmap(q)
-                if (bmp != null) {
-                    val badgeSize = (cellW * 0.44f).coerceIn(28f, 68f)
-                    val bx = rect.left + (sq.first + 1f) * cellW - badgeSize * 0.85f
-                    val by = rect.top + sq.second * cellH - badgeSize * 0.15f
-                    canvas.drawBitmap(bmp, null, RectF(bx, by, bx + badgeSize, by + badgeSize), null)
-                }
-            }
+            oppBadge?.let { drawBadgeIcon(canvas, rect, cellW, cellH, it) }
+            myBadge?.let { drawBadgeIcon(canvas, rect, cellW, cellH, it) }
         }
     }
 

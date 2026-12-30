@@ -8,6 +8,7 @@ enum class MoveQuality(
     val drawableName: String,
     val colorInt: Int
 ) {
+    BOOK("Sách giáo khoa", "📖", "eval_book", Color.rgb(168, 136, 101)),
     BRILLIANT("Tuyệt vời (!!)", "!!", "eval_brilliant", Color.rgb(27, 172, 166)),
     GREAT("Rất hay (!)", "!", "eval_great", Color.rgb(92, 139, 176)),
     BEST("Tốt nhất (★)", "★", "eval_best", Color.rgb(129, 182, 76)),

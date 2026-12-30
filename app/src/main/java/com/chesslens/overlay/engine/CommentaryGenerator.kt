@@ -57,6 +57,7 @@ object CommentaryGenerator {
 
         // Quality + tactical context
         return when (res.quality) {
+            MoveQuality.BOOK -> "Nước đi khai cuộc theo sách giáo khoa ($mv)."
             MoveQuality.BRILLIANT -> {
                 if (capName != null) "Đòn ${pName} ăn $capName quá đỉnh, mở toang thế trận!"
                 else "Nước $pName $dest xuất sắc, tạo sức ép quyết định!"
