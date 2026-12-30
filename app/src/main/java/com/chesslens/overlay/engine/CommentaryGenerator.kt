@@ -123,21 +123,41 @@ object CommentaryGenerator {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             }
+            val pName = pieceName(ctx.movedPiece)
+            val capInfo = if (ctx.capturedPiece != '.') "ăn ${pieceName(ctx.capturedPiece)}" else "không ăn quân"
+            val special = buildString {
+                if (ctx.isCastle) append("nhập thành, ")
+                if (ctx.isPromotion) append("phong cấp, ")
+                if (ctx.isCenterMove) append("chiếm trung tâm, ")
+            }
+            val evStr = "%+.2f".format(res.evalCp / 100.0)
+            val deltaStr = "%+.2f".format(res.deltaCp / 100.0)
             val prompt = buildString {
-                append("Bình luận tiếng Việt chi tiết, súc tích dưới 36 từ, nêu rõ lý do tốt/xấu và mối đe doạ, không ghi chữ Ta hay Địch. ")
-                append("Không ghi số eval dài dòng. ")
-                append("FEN: ${ctx.fen}. ")
-                if (ctx.lastMoveUci.isNotBlank()) append("Vừa đi: ${ctx.lastMoveUci} (${res.quality.label}). ")
-                append("Gợi ý tốt nhất: ${res.bestMoveUci}. ")
-                if (res.threatUci.isNotBlank()) append("Đe doạ: ${res.threatUci}. ")
-                append("Điểm cp: ${res.evalCp}.")
+                append("Phân tích đúng 1-2 câu tiếng Việt (<= 36 từ) dựa CHÍNH XÁC trên số liệu Stockfish sau. ")
+                append("CẤM bịa quân cờ không có trong dữ liệu, CẤM nói lời động viên chung chung, CẤM ghi chữ Ta hay Địch.\n")
+                append("- Nước vừa đi: $pName ${ctx.lastMoveUci} ($capInfo${if (special.isNotEmpty()) ", ${special.trimEnd(',', ' ')}" else ""})\n")
+                append("- Đánh giá: ${res.quality.label} | Eval: $evStr | Thay đổi: $deltaStr\n")
+                if (res.mateIn != null) append("- Chiếu hết: ${res.mateIn} nước\n")
+                if (res.bestMoveUci.length >= 4 && res.bestMoveUci != ctx.lastMoveUci) {
+                    append("- Nước máy thích hơn: ${res.bestMoveUci}\n")
+                }
+                if (res.threatUci.length >= 4) append("- Đe doạ trực tiếp từ đối thủ: ${res.threatUci}\n")
+                if (res.ourThreatUci.length >= 4) append("- Đòn tiếp theo có thể ép địch: ${res.ourThreatUci}\n")
+                append("Giải thích ngắn: vì sao nước này ${res.quality.label.lowercase()}, có mối đe doạ gì và nên chú ý ô/nước nào.")
             }
             val body = JSONObject().apply {
+                put("systemInstruction", JSONObject().put("parts", JSONArray().put(
+                    JSONObject().put("text", "Bạn là bộ tóm tắt phân tích Stockfish. Chỉ giải thích dữ liệu được cấp, giọng súc tích, thực tế, không bịa đặt.")
+                )))
                 put("contents", JSONArray().put(
                     JSONObject().put("parts", JSONArray().put(
                         JSONObject().put("text", prompt)
                     ))
                 ))
+                put("generationConfig", JSONObject().apply {
+                    put("temperature", 0.2)
+                    put("maxOutputTokens", 96)
+                })
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
                 it.write(body.toString())
