@@ -6,21 +6,17 @@ import android.graphics.RectF
 import kotlin.math.abs
 
 /**
- * Tracks visual diffs across the 8x8 grid of a detected board crop.
- * Uses mean RGB signature inside the inner 56% of each square (avoiding grid borders)
- * and a stability check so animations/drags don't trigger false moves.
+ * Refactored diff tracker with overlay exclusion rect so the app NEVER triggers
+ * fake moves (like c2a2) from its own floating panel UI.
  */
 class MoveDiffTracker {
 
-    // Flattened 64 * 3 RGB mean signature of the last confirmed stable board state
     private var stableSig: IntArray? = null
     private var pendingChanged: List<Pair<Int, Int>>? = null
-    private var pendingSig: IntArray? = null
 
     fun reset() {
         stableSig = null
         pendingChanged = null
-        pendingSig = null
     }
 
     fun isAnchored(): Boolean = stableSig != null
@@ -28,14 +24,13 @@ class MoveDiffTracker {
     fun anchor(bitmap: Bitmap, bounds: RectF) {
         stableSig = computeSignature(bitmap, bounds)
         pendingChanged = null
-        pendingSig = null
     }
 
-    /**
-     * Checks the current frame against the last stable board signature.
-     * Returns the changed screen-space squares (sorted highest diff first) once stable.
-     */
-    fun detectChange(bitmap: Bitmap, bounds: RectF): List<Pair<Int, Int>>? {
+    fun detectChange(
+        bitmap: Bitmap,
+        bounds: RectF,
+        excludeRect: RectF? = null
+    ): List<Pair<Int, Int>>? {
         val prev = stableSig
         val curr = computeSignature(bitmap, bounds)
         if (prev == null) {
@@ -43,10 +38,21 @@ class MoveDiffTracker {
             return null
         }
 
-        // Compute per-square color diff
+        val cellW = bounds.width() / 8f
+        val cellH = bounds.height() / 8f
         val diffs = ArrayList<Triple<Int, Int, Int>>(64)
+
         for (sr in 0..7) {
             for (sf in 0..7) {
+                val sqRect = RectF(
+                    bounds.left + sf * cellW,
+                    bounds.top + sr * cellH,
+                    bounds.left + (sf + 1) * cellW,
+                    bounds.top + (sr + 1) * cellH
+                )
+                // Skip ANY square overlapped by our own floating panel/bubble
+                if (excludeRect != null && RectF.intersects(sqRect, excludeRect)) continue
+
                 val idx = (sr * 8 + sf) * 3
                 val d = abs(curr[idx] - prev[idx]) +
                     abs(curr[idx + 1] - prev[idx + 1]) +
@@ -59,26 +65,27 @@ class MoveDiffTracker {
 
         if (diffs.size < 2) {
             pendingChanged = null
-            pendingSig = null
             return null
         }
 
         diffs.sortByDescending { it.third }
-        // Keep top 4 if back-rank castling, otherwise top 2
         val limit = if (diffs.size >= 4 && diffs[3].third >= CASTLE_DIFF_THRESHOLD) 4 else 2
         val candidate = diffs.take(limit).map { it.first to it.second }
 
-        // Require 1 extra frame stability so mid-drag/animation frames are ignored
         val prevPending = pendingChanged
         if (prevPending != null && prevPending.toSet() == candidate.toSet()) {
-            stableSig = curr
+            // Only update changed squares in stableSig so occluded squares stay clean
+            for ((sf, sr) in candidate) {
+                val idx = (sr * 8 + sf) * 3
+                prev[idx] = curr[idx]
+                prev[idx + 1] = curr[idx + 1]
+                prev[idx + 2] = curr[idx + 2]
+            }
             pendingChanged = null
-            pendingSig = null
             return candidate
         }
 
         pendingChanged = candidate
-        pendingSig = curr
         return null
     }
 
@@ -96,15 +103,11 @@ class MoveDiffTracker {
                 val right = bounds.left + (sf + 0.78f) * cellW
                 val bottom = bounds.top + (sr + 0.78f) * cellH
 
-                var rSum = 0L
-                var gSum = 0L
-                var bSum = 0L
-                var cnt = 0
-                val grid = 4
-                for (gy in 0 until grid) {
-                    for (gx in 0 until grid) {
-                        val px = (left + (right - left) * gx / (grid - 1)).toInt().coerceIn(0, w - 1)
-                        val py = (top + (bottom - top) * gy / (grid - 1)).toInt().coerceIn(0, h - 1)
+                var rSum = 0L; var gSum = 0L; var bSum = 0L; var cnt = 0
+                for (gy in 0..3) {
+                    for (gx in 0..3) {
+                        val px = (left + (right - left) * gx / 3f).toInt().coerceIn(0, w - 1)
+                        val py = (top + (bottom - top) * gy / 3f).toInt().coerceIn(0, h - 1)
                         val c = bmp.getPixel(px, py)
                         rSum += Color.red(c)
                         gSum += Color.green(c)
@@ -122,7 +125,7 @@ class MoveDiffTracker {
     }
 
     companion object {
-        private const val SQUARE_DIFF_THRESHOLD = 42
-        private const val CASTLE_DIFF_THRESHOLD = 36
+        private const val SQUARE_DIFF_THRESHOLD = 46
+        private const val CASTLE_DIFF_THRESHOLD = 38
     }
 }

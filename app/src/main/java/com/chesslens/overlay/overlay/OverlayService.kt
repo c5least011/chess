@@ -8,8 +8,10 @@ import android.app.Service
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.IBinder
 import android.util.TypedValue
 import android.view.Gravity
@@ -64,17 +66,16 @@ class OverlayService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var observeJob: Job? = null
 
-    // All feature buttons are real-time toggles
     private var isObserving = true
     private var toggleAnalyzeBadge = true
     private var toggleSuggestion = true
     private var toggleThreat = true
     private var toggleCommentary = true
     private var showBoardBorder = false
-    private var forceSideBottom: Boolean? = null // null = auto
+    private var forceSideBottom: Boolean? = null
 
     private var isExpanded = false
-    private var activeTab = 0 // 0 = General, 1 = Setting
+    private var activeTab = 0
     private var config = EngineConfig()
 
     private var lastBoard: DetectedBoard? = null
@@ -109,10 +110,29 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        )
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         wm.addView(highlightView, params)
+    }
+
+    private fun getPanelExcludeRect(): RectF? {
+        if (!::panelRoot.isInitialized || panelRoot.width == 0 || panelRoot.height == 0) return null
+        val loc = IntArray(2)
+        panelRoot.getLocationOnScreen(loc)
+        val pad = dp(6).toFloat()
+        return RectF(
+            loc[0] - pad,
+            loc[1] - pad,
+            loc[0] + panelRoot.width + pad,
+            loc[1] + panelRoot.height + pad
+        )
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -126,7 +146,7 @@ class OverlayService : Service() {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = dp(12)
-            y = dp(90)
+            y = dp(42)
         }
 
         val headerRow = LinearLayout(this).apply {
@@ -145,7 +165,7 @@ class OverlayService : Service() {
                 setColor(Color.argb(235, 22, 24, 30))
                 setStroke(dp(2), Color.rgb(0, 230, 118))
             }
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
         }
 
         coachChatBox = LinearLayout(this).apply {
@@ -166,15 +186,13 @@ class OverlayService : Service() {
         coachIcon = ImageView(this).apply {
             val resId = resources.getIdentifier("eval_best", "drawable", packageName)
             if (resId != 0) setImageResource(resId)
-            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply {
-                marginEnd = dp(8)
-            }
+            layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(8) }
         }
         coachChatText = TextView(this).apply {
-            text = "HLV: Mở bàn cờ từ đầu trận để bắt đầu theo dõi..."
+            text = "HLV: Sẵn sàng phân tích..."
             textSize = 11f
             setTextColor(Color.WHITE)
-            maxWidth = dp(215)
+            maxWidth = dp(220)
             maxLines = 3
         }
         coachChatBox.addView(coachIcon)
@@ -223,17 +241,12 @@ class OverlayService : Service() {
         var swipeStartX = 0f
         tabFlipper.setOnTouchListener { _, ev ->
             when (ev.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    swipeStartX = ev.x
-                    false
-                }
+                MotionEvent.ACTION_DOWN -> { swipeStartX = ev.x; false }
                 MotionEvent.ACTION_UP -> {
                     val dx = ev.x - swipeStartX
-                    if (dx < -dp(40) && activeTab == 0) {
-                        switchTab(1); true
-                    } else if (dx > dp(40) && activeTab == 1) {
-                        switchTab(0); true
-                    } else false
+                    if (dx < -dp(40) && activeTab == 0) { switchTab(1); true }
+                    else if (dx > dp(40) && activeTab == 1) { switchTab(0); true }
+                    else false
                 }
                 else -> false
             }
@@ -309,7 +322,7 @@ class OverlayService : Service() {
             setTextColor(Color.WHITE)
         }
         sideInfoView = TextView(this).apply {
-            text = "Phe: Tự động • Move-diff: Sẵn sàng"
+            text = "Phe: Tự động"
             textSize = 10.5f
             setTextColor(Color.rgb(175, 190, 210))
         }
@@ -404,7 +417,7 @@ class OverlayService : Service() {
                 lastAnalysis = null
                 lastAnalyzedFen = ""
                 highlightView.clearHighlights()
-                coachChatText.text = "HLV: Đã reset về thế cờ khai cuộc. Sẵn sàng theo dõi ván mới!"
+                coachChatText.text = "HLV: Đã reset về khai cuộc."
                 statusTitle.text = "Đã reset lịch sử ván"
             }
         ))
@@ -449,15 +462,15 @@ class OverlayService : Service() {
                     continue
                 }
 
-                val board = BoardDetector.detect(frame, forceSideBottom = forceSideBottom)
+                val exclude = getPanelExcludeRect()
+                val board = BoardDetector.detect(frame, forceSideBottom = forceSideBottom, excludeRect = exclude)
 
-                // Anchor initial starting board frame or detect move diff
                 if (!moveDiffTracker.isAnchored()) {
                     moveDiffTracker.anchor(frame, board.bounds)
                     chessState.reset()
                     lastAnalyzedFen = ""
                 } else {
-                    val changed = moveDiffTracker.detectChange(frame, board.bounds)
+                    val changed = moveDiffTracker.detectChange(frame, board.bounds, exclude)
                     if (changed != null) {
                         chessState.applyScreenDiff(changed, board.whiteAtBottom)
                     }
@@ -467,7 +480,6 @@ class OverlayService : Service() {
                 val liveFen = chessState.toFen()
                 lastBoard = board
 
-                // Only call engine when FEN actually changed (saves API quota & CPU)
                 if (liveFen != lastAnalyzedFen) {
                     val res = engine.analyze(liveFen, config, board.whiteAtBottom)
                     lastAnalysis = res
@@ -475,16 +487,17 @@ class OverlayService : Service() {
 
                     launch(Dispatchers.Main) {
                         val sideLabel = if (board.whiteAtBottom) "Trắng" else "Đen"
-                        val lastMv = if (chessState.lastMoveUci.isNotBlank()) " • Vừa đi: ${chessState.lastMoveUci}" else ""
-                        sideInfoView.text = "Phe: $sideLabel$lastMv"
+                        val lastMv = if (chessState.lastMoveUci.isNotBlank()) " • Đi: ${chessState.lastMoveUci}" else ""
+                        val srcLabel = if (res.source.isNotBlank()) " • ${res.source}" else ""
+                        sideInfoView.text = "Phe: $sideLabel$lastMv$srcLabel"
                         updateQualityIcon(res.quality.drawableName)
-                        statusTitle.text = "${res.quality.label} (${"%.2f".format(res.evalCp / 100.0)})"
 
                         if (res.bestMoveUci.isNotBlank()) {
-                            val comment = CommentaryGenerator.buildFromAnalysis(res)
-                            coachChatText.text = "HLV: $comment"
+                            statusTitle.text = "${res.quality.label} (${"%.2f".format(res.evalCp / 100.0)})"
+                            coachChatText.text = "HLV: ${CommentaryGenerator.buildFromAnalysis(res)}"
                         } else {
-                            coachChatText.text = "HLV: Chưa lấy được gợi ý (kiểm tra mạng/Stockfish)."
+                            statusTitle.text = "Không lấy được gợi ý"
+                            coachChatText.text = "HLV: ${res.errorMsg.ifBlank { "Lỗi kết nối engine" }}"
                         }
 
                         highlightView.updateLayerState(
@@ -504,7 +517,7 @@ class OverlayService : Service() {
                     }
                 }
 
-                delay(350L)
+                delay(380L)
             }
         }
     }

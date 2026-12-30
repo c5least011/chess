@@ -17,15 +17,23 @@ import java.io.BufferedWriter
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 data class EngineConfig(
-    val strengthLevel: Int = 20,       // 0..20 Stockfish Skill Level
-    val maxThinkMs: Long = 1000L,      // Max think time in ms
+    val strengthLevel: Int = 20,
+    val maxThinkMs: Long = 1000L,
     val useApiFallback: Boolean = true,
     val humanPsychMode: Boolean = true
 )
 
+/**
+ * Refactored multi-backend engine manager:
+ * 1. Local Stockfish UCI (if bundled in assets/stockfish)
+ * 2. Lichess Cloud Eval API (GET, fast, MultiPV=3, zero auth)
+ * 3. Chess-API.com fallback (POST, works for positions not in cloud DB)
+ * Always reports exact errorMsg instead of failing silently.
+ */
 class EngineManager(private val context: Context) {
 
     private var sfProcess: Process? = null
@@ -34,8 +42,8 @@ class EngineManager(private val context: Context) {
     private var lastEvalCp: Int? = null
 
     private val http = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
         .build()
 
     fun isLocalReady(): Boolean = sfProcess != null
@@ -76,12 +84,23 @@ class EngineManager(private val context: Context) {
     suspend fun analyze(fen: String, config: EngineConfig, whiteAtBottom: Boolean): AnalysisResult =
         withContext(Dispatchers.IO) {
             if (sfProcess != null) {
-                analyzeLocalUci(fen, config, whiteAtBottom)
-            } else if (config.useApiFallback) {
-                analyzeViaApi(fen, config, whiteAtBottom)
-            } else {
-                AnalysisResult(quality = MoveQuality.GOOD)
+                return@withContext analyzeLocalUci(fen, config, whiteAtBottom)
             }
+            if (!config.useApiFallback) {
+                return@withContext AnalysisResult(errorMsg = "Chưa có Stockfish & API đang tắt")
+            }
+
+            // 1. Try Lichess Cloud Eval first (super fast + MultiPV)
+            val lichess = analyzeViaLichess(fen, config, whiteAtBottom)
+            if (lichess.bestMoveUci.isNotBlank()) return@withContext lichess
+
+            // 2. Fallback to Chess-API.com
+            val chessApi = analyzeViaChessApi(fen, config, whiteAtBottom)
+            if (chessApi.bestMoveUci.isNotBlank()) return@withContext chessApi
+
+            AnalysisResult(
+                errorMsg = "Lỗi API: Lichess(${lichess.errorMsg}) | ChessAPI(${chessApi.errorMsg})"
+            )
         }
 
     private fun analyzeLocalUci(fen: String, config: EngineConfig, whiteAtBottom: Boolean): AnalysisResult {
@@ -116,18 +135,126 @@ class EngineManager(private val context: Context) {
         val pv2 = multiPvMoves[2]
         val evalCp = pv1?.first ?: 0
         val pvGap = if (pv2 != null) evalCp - pv2.first else 999
-        // Threat is strictly derived from the opponent's best reply after the suggested move
         val threatMove = pv1?.second?.getOrNull(1) ?: ""
         val psychMove = if (config.humanPsychMode && pv2 != null && pvGap <= 35) {
             pv2.second.firstOrNull() ?: ""
-        } else {
-            ""
-        }
+        } else ""
 
+        return buildResult(bestMove, threatMove, psychMove, evalCp, mateIn, pvGap, whiteAtBottom, "Stockfish")
+    }
+
+    private fun analyzeViaLichess(fen: String, config: EngineConfig, whiteAtBottom: Boolean): AnalysisResult {
+        return try {
+            val enc = URLEncoder.encode(fen, "UTF-8")
+            val url = "https://lichess.org/api/cloud-eval?fen=$enc&multiPv=3"
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/json")
+                .header("User-Agent", "ChessLensOverlay/1.0")
+                .get()
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return AnalysisResult(errorMsg = "HTTP ${resp.code}")
+                }
+                val json = JSONObject(resp.body?.string().orEmpty())
+                val pvs = json.optJSONArray("pvs") ?: return AnalysisResult(errorMsg = "No PV")
+                if (pvs.length() == 0) return AnalysisResult(errorMsg = "Empty PV")
+
+                val pv0 = pvs.getJSONObject(0)
+                val moves0 = pv0.optString("moves", "").trim().split(" ").filter { it.isNotBlank() }
+                val best = moves0.getOrNull(0) ?: return AnalysisResult(errorMsg = "No move")
+                val threat = moves0.getOrNull(1) ?: ""
+                val mate = if (pv0.has("mate") && !pv0.isNull("mate")) pv0.optInt("mate") else null
+                val evalCp = if (mate != null) {
+                    if (mate > 0) 9999 else -9999
+                } else {
+                    pv0.optInt("cp", 0)
+                }
+
+                var psych = ""
+                var pvGap = 999
+                if (pvs.length() > 1) {
+                    val pv1 = pvs.getJSONObject(1)
+                    val eval1 = pv1.optInt("cp", evalCp)
+                    pvGap = evalCp - eval1
+                    val moves1 = pv1.optString("moves", "").trim().split(" ")
+                    if (config.humanPsychMode && pvGap <= 35) {
+                        psych = moves1.getOrNull(0) ?: ""
+                    }
+                }
+
+                buildResult(best, threat, psych, evalCp, mate, pvGap, whiteAtBottom, "Lichess")
+            }
+        } catch (e: Exception) {
+            AnalysisResult(errorMsg = e.javaClass.simpleName)
+        }
+    }
+
+    private fun analyzeViaChessApi(fen: String, config: EngineConfig, whiteAtBottom: Boolean): AnalysisResult {
+        return try {
+            val payload = JSONObject().apply {
+                put("fen", fen)
+                put("depth", 12)
+                put("maxThinkingTime", (config.maxThinkMs / 1000.0).coerceIn(0.2, 5.0))
+            }
+            val req = Request.Builder()
+                .url("https://chess-api.com/v1")
+                .header("Accept", "application/json")
+                .header("User-Agent", "ChessLensOverlay/1.0")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return AnalysisResult(errorMsg = "HTTP ${resp.code}")
+                }
+                val raw = resp.body?.string().orEmpty()
+                val json = JSONObject(raw)
+                val type = json.optString("type", "")
+                if (type == "error") {
+                    return AnalysisResult(errorMsg = json.optString("text", "API err"))
+                }
+
+                val fromSq = json.optString("from", "")
+                val toSq = json.optString("to", "")
+                val best = when {
+                    json.optString("lan", "").length >= 4 -> json.optString("lan")
+                    fromSq.length == 2 && toSq.length == 2 -> fromSq + toSq
+                    json.optString("move", "").length >= 4 -> json.optString("move")
+                    else -> ""
+                }
+                if (best.isBlank()) return AnalysisResult(errorMsg = "No move in JSON")
+
+                val mate = if (json.has("mate") && !json.isNull("mate")) json.optInt("mate") else null
+                val evalCp = if (mate != null) {
+                    if (mate > 0) 9999 else -9999
+                } else {
+                    (json.optDouble("eval", 0.0) * 100).toInt()
+                }
+                val cont = json.optJSONArray("continuationArr")
+                val threat = if (cont != null && cont.length() > 1) cont.optString(1, "") else ""
+
+                buildResult(best, threat, "", evalCp, mate, 100, whiteAtBottom, "ChessAPI")
+            }
+        } catch (e: Exception) {
+            AnalysisResult(errorMsg = e.javaClass.simpleName)
+        }
+    }
+
+    private fun buildResult(
+        bestMove: String,
+        threatMove: String,
+        psychMove: String,
+        evalCp: Int,
+        mateIn: Int?,
+        pvGap: Int,
+        whiteAtBottom: Boolean,
+        source: String
+    ): AnalysisResult {
         val prev = lastEvalCp
         val delta = if (prev != null) evalCp - prev else 0
         lastEvalCp = evalCp
-        val quality = classifyMove(delta, pvGap, config.humanPsychMode && psychMove.isNotBlank(), prev == null)
+        val quality = classifyMove(delta, pvGap, psychMove.isNotBlank(), prev == null)
 
         val bestArrow = parseUci(bestMove, ArrowKind.BEST_MOVE, whiteAtBottom)
         val threatArrow = parseUci(threatMove, ArrowKind.THREAT, whiteAtBottom)
@@ -144,61 +271,12 @@ class EngineManager(private val context: Context) {
             deltaCp = delta,
             mateIn = mateIn,
             quality = quality,
-            pvLines = multiPvMoves.values.map { it.second.take(4).joinToString(" ") },
             bestArrow = bestArrow,
             threatArrow = threatArrow,
             psychArrow = psychArrow,
-            badgeSquare = bestArrow?.let { it.toFile to it.toRank }
+            badgeSquare = bestArrow?.let { it.toFile to it.toRank },
+            source = source
         )
-    }
-
-    private fun analyzeViaApi(fen: String, config: EngineConfig, whiteAtBottom: Boolean): AnalysisResult {
-        return try {
-            val payload = JSONObject().apply {
-                put("fen", fen)
-                put("depth", 12)
-            }
-            val req = Request.Builder()
-                .url("https://chess-api.com/v1")
-                .post(payload.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return AnalysisResult(quality = MoveQuality.GOOD)
-                }
-                val json = JSONObject(resp.body?.string().orEmpty())
-                val best = json.optString("move", "")
-                val evalDouble = json.optDouble("eval", 0.0)
-                val evalCp = (evalDouble * 100).toInt()
-                val mate = if (json.has("mate") && !json.isNull("mate")) json.optInt("mate") else null
-                val cont = json.optJSONArray("continuationArr")
-                // Threat derived from suggestion continuation
-                val threat = if (cont != null && cont.length() > 1) cont.optString(1, "") else ""
-
-                val prev = lastEvalCp
-                val delta = if (prev != null) evalCp - prev else 0
-                lastEvalCp = evalCp
-                val quality = classifyMove(delta, 100, false, prev == null)
-
-                val bestArrow = parseUci(best, ArrowKind.BEST_MOVE, whiteAtBottom)
-                val threatArrow = parseUci(threat, ArrowKind.THREAT, whiteAtBottom)
-
-                AnalysisResult(
-                    bestMoveUci = best,
-                    threatUci = threat,
-                    evalCp = evalCp,
-                    prevEvalCp = prev,
-                    deltaCp = delta,
-                    mateIn = mate,
-                    quality = quality,
-                    bestArrow = bestArrow,
-                    threatArrow = threatArrow,
-                    badgeSquare = bestArrow?.let { it.toFile to it.toRank }
-                )
-            }
-        } catch (_: Exception) {
-            AnalysisResult(quality = MoveQuality.GOOD)
-        }
     }
 
     private fun classifyMove(

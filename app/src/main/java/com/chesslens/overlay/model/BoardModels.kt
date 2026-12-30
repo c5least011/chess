@@ -62,5 +62,7 @@ data class AnalysisResult(
     val bestArrow: MoveArrow? = null,
     val threatArrow: MoveArrow? = null,
     val psychArrow: MoveArrow? = null,
-    val badgeSquare: Pair<Int, Int>? = null
+    val badgeSquare: Pair<Int, Int>? = null,
+    val source: String = "",
+    val errorMsg: String = ""
 )
