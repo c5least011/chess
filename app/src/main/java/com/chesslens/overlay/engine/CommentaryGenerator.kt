@@ -15,7 +15,8 @@ data class MoveContext(
     val isCastle: Boolean = false,
     val isPromotion: Boolean = false,
     val isCenterMove: Boolean = false,
-    val fen: String = ""
+    val fen: String = "",
+    val prevBestMoveUci: String = ""
 )
 
 object CommentaryGenerator {
@@ -35,69 +36,71 @@ object CommentaryGenerator {
         return if (words.size <= 36) words.joinToString(" ") else words.take(36).joinToString(" ")
     }
 
+    /**
+     * Pure analytical commentary on the move just played (NO "Nên đi", NO "Đề phòng", NO "Đòn tiếp").
+     * Explains quality, material/capture, eval & delta, and tactical consequence.
+     */
     fun buildSmartLocal(res: AnalysisResult, ctx: MoveContext): String {
         val mv = ctx.lastMoveUci
         val pName = pieceName(ctx.movedPiece)
         val capName = if (ctx.capturedPiece != '.') pieceName(ctx.capturedPiece) else null
         val dest = if (mv.length >= 4) mv.substring(2, 4) else ""
-        val threatNote = buildString {
-            if (res.threatUci.length >= 4) append(" Đề phòng ${res.threatUci}.")
-            if (res.ourThreatUci.length >= 4) append(" Đòn tiếp: ${res.ourThreatUci}.")
-        }
-        val betterNote = if (res.bestMoveUci.length >= 4 && res.bestMoveUci != mv) " Nên đi ${res.bestMoveUci}." else ""
+
+        // Stockfish side-to-move is opponent after our move -> negate eval/mate for our perspective
+        val myEvalCp = -res.evalCp
+        val ev = "%+.1f".format(myEvalCp / 100.0)
+        val delta = "%+.1f".format(res.deltaCp / 100.0)
 
         if (res.mateIn != null) {
-            return clip36(if (res.mateIn > 0) {
-                "Sát cục! Chiếu hết sau ${res.mateIn} nước — tiếp tục với ${res.bestMoveUci}."
+            return clip36(if (res.mateIn < 0) {
+                "Nước $pName $dest mở ra thế chiếu hết cưỡng bức sau ${-res.mateIn} nước."
             } else {
-                "Nguy cơ chiếu hết sau ${-res.mateIn} nước"
+                "Nước $pName $dest để lộ đòn chiếu hết sau ${res.mateIn} nước."
             })
         }
 
         if (ctx.isCastle) {
-            return clip36("Nhập thành an toàn, mở Xe")
+            return clip36("Nhập thành củng cố an toàn Vua và kết nối Xe ($ev).")
         }
         if (ctx.isPromotion) {
-            return clip36("Phong cấp ưu thế (${"%+.1f".format(res.evalCp / 100.0)})")
+            return clip36("Phong cấp tạo ưu thế chất vượt trội ($ev, $delta).")
         }
 
         val out = when (res.quality) {
-            MoveQuality.BOOK -> "Nước đi khai cuộc theo sách giáo khoa ($mv)."
+            MoveQuality.BOOK -> "Nước $pName $dest đi theo lý thuyết khai cuộc ($ev)."
             MoveQuality.BRILLIANT -> {
-                if (capName != null) "Đòn ${pName} ăn $capName quá đỉnh, mở toang thế trận!"
-                else "Nước $pName $dest xuất sắc, tạo sức ép quyết định!"
+                if (capName != null) "Thí quân bằng $pName ăn $capName ($ev, $delta), phá vỡ cấu trúc phòng thủ."
+                else "Thí quân sắc bén với $pName $dest ($ev, $delta), tạo ưu thế chiến thuật rõ rệt."
             }
             MoveQuality.GREAT -> {
-                if (capName != null) "Ăn $capName rất chuẩn, giữ trọn lợi thế."
-                else "Nước $pName $dest rất sắc, duy trì nhịp tấn công."
+                if (capName != null) "Nước duy nhất chuẩn xác: $pName ăn $capName giữ vững lợi thế ($ev, $delta)."
+                else "Nước $pName $dest là phương án duy nhất giữ chặt ưu thế ($ev, $delta)."
             }
             MoveQuality.BLUNDER -> {
-                val drop = "%.1f".format(res.deltaCp / 100.0)
-                if (capName != null) "Hớ nặng ($drop)! Ăn $capName nhưng hở đòn phản công.$threatNote"
-                else "Blunder $pName $dest ($drop)!$threatNote$betterNote"
+                if (capName != null) "Sai lầm nghiêm trọng ($ev, $delta): ăn $capName nhưng mất cân bằng thế trận."
+                else "Sai lầm nghiêm trọng với $pName $dest ($ev, mất lợi thế $delta)."
             }
             MoveQuality.MISS -> {
-                "Bỏ lỡ cơ hội chiến thuật với $pName $dest.$betterNote"
+                "Bỏ lỡ cơ hội thắng rõ với $pName $dest ($ev, hụt $delta)."
             }
             MoveQuality.MISTAKE -> {
-                val drop = "%.1f".format(res.deltaCp / 100.0)
-                "Đi $pName $dest hơi sai ($drop).$threatNote$betterNote"
+                if (capName != null) "Ăn $capName bằng $pName làm giảm ưu thế đáng kể ($ev, $delta)."
+                else "Nước $pName $dest thiếu chính xác, tụt điểm rõ rệt ($ev, $delta)."
             }
             MoveQuality.INACCURACY -> {
-                if (ctx.isCenterMove) "Đẩy $pName ra $dest hơi sớm.$betterNote"
-                else "Nước $pName $dest chưa tối ưu.$betterNote"
+                if (ctx.isCenterMove) "Đẩy $pName ra $dest hơi vội, giảm nhẹ độ chặt thế trận ($ev, $delta)."
+                else "Nước $pName $dest chưa thật tối ưu, mất nhẹ ưu thế ($ev, $delta)."
             }
             MoveQuality.INTERESTING -> {
-                "Nước $pName $dest táo bạo, dễ gây áp lực tâm lí đối thủ.$threatNote"
+                "Nước $pName $dest mạo hiểm có tính toán ($ev, $delta), tạo biến phức tạp."
             }
             MoveQuality.BEST, MoveQuality.GOOD -> {
-                val ev = "%+.1f".format(res.evalCp / 100.0)
                 when {
-                    capName != null -> "Ăn $capName gọn gàng ($ev), giữ thế chủ động.$threatNote"
-                    ctx.isCenterMove -> "Đẩy $pName chiếm trung tâm ($ev), mở đường cho Tượng/Hậu.$threatNote"
-                    ctx.movedPiece.lowercaseChar() in listOf('n', 'b') -> "Phát triển $pName lên $dest ($ev), tăng kiểm soát ô trung tâm.$threatNote"
-                    mv.isNotBlank() -> "Đi $pName $dest chắc chắn ($ev), cấu trúc ổn định.$threatNote"
-                    else -> "Khai cuộc sẵn sàng ($ev), gợi ý mở màn: ${res.bestMoveUci}."
+                    capName != null -> "Ăn $capName gọn gàng bằng $pName ($ev, $delta), duy trì cấu trúc tốt."
+                    ctx.isCenterMove -> "Đẩy $pName chiếm ô trung tâm $dest ($ev, $delta), mở không gian phát triển."
+                    ctx.movedPiece.lowercaseChar() in listOf('n', 'b') -> "Phát triển $pName lên $dest ($ev, $delta), tăng áp lực khu trung tâm."
+                    mv.isNotBlank() -> "Nước $pName $dest vững chắc ($ev, $delta), giữ thế cân bằng ổn định."
+                    else -> "Thế trận hiện tại ở mức $ev."
                 }
             }
         }
@@ -123,24 +126,22 @@ object CommentaryGenerator {
                 if (ctx.isPromotion) append("phong cấp, ")
                 if (ctx.isCenterMove) append("chiếm trung tâm, ")
             }
-            val evStr = "%+.2f".format(res.evalCp / 100.0)
+            val evStr = "%+.2f".format(-res.evalCp / 100.0)
             val deltaStr = "%+.2f".format(res.deltaCp / 100.0)
             val prompt = buildString {
-                append("Phân tích đúng 1-2 câu tiếng Việt (<= 36 từ) dựa CHÍNH XÁC trên số liệu Stockfish sau. ")
-                append("CẤM bịa quân cờ không có trong dữ liệu, CẤM nói lời động viên chung chung, CẤM ghi chữ Ta hay Địch.\n")
+                append("Phân tích đúng 1-2 câu tiếng Việt (<= 36 từ) về nước VỪA ĐI dựa CHÍNH XÁC trên số liệu Stockfish sau.\n")
+                append("CẤM gợi ý nước tiếp theo, CẤM viết 'Nên đi', 'Đề phòng', 'Đòn tiếp', CẤM bịa quân cờ không có trong dữ liệu, CẤM ghi chữ Ta hay Địch.\n")
                 append("- Nước vừa đi: $pName ${ctx.lastMoveUci} ($capInfo${if (special.isNotEmpty()) ", ${special.trimEnd(',', ' ')}" else ""})\n")
-                append("- Đánh giá: ${res.quality.label} | Eval: $evStr | Thay đổi: $deltaStr\n")
-                if (res.mateIn != null) append("- Chiếu hết: ${res.mateIn} nước\n")
-                if (res.bestMoveUci.length >= 4 && res.bestMoveUci != ctx.lastMoveUci) {
-                    append("- Nước máy thích hơn: ${res.bestMoveUci}\n")
+                append("- Xếp loại: ${res.quality.label} | Eval: $evStr | Biến động: $deltaStr\n")
+                if (res.mateIn != null) {
+                    if (res.mateIn < 0) append("- Mở ra chiếu hết sau ${-res.mateIn} nước\n")
+                    else append("- Để lộ chiếu hết sau ${res.mateIn} nước\n")
                 }
-                if (res.threatUci.length >= 4) append("- Đe doạ trực tiếp từ đối thủ: ${res.threatUci}\n")
-                if (res.ourThreatUci.length >= 4) append("- Đòn tiếp theo có thể ép địch: ${res.ourThreatUci}\n")
-                append("Giải thích ngắn: vì sao nước này ${res.quality.label.lowercase()}, có mối đe doạ gì và nên chú ý ô/nước nào.")
+                append("Chỉ giải thích ngắn gọn vì sao nước ${ctx.lastMoveUci} được đánh giá là ${res.quality.label.lowercase()} dựa trên ăn quân, eval và biến động điểm.")
             }
             val body = JSONObject().apply {
                 put("systemInstruction", JSONObject().put("parts", JSONArray().put(
-                    JSONObject().put("text", "Bạn là bộ tóm tắt phân tích Stockfish. Chỉ giải thích dữ liệu được cấp, giọng súc tích, thực tế, không bịa đặt.")
+                    JSONObject().put("text", "Bạn chỉ phân tích chất lượng nước vừa đi dựa trên dữ liệu Stockfish. Không đưa lời khuyên, không gợi ý nước tiếp theo, không bịa đặt.")
                 )))
                 put("contents", JSONArray().put(
                     JSONObject().put("parts", JSONArray().put(

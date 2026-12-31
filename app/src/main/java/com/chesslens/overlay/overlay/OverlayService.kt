@@ -94,6 +94,7 @@ class OverlayService : Service() {
     @Volatile private var mySquareBadge: SquareBadge? = null
     @Volatile private var oppSquareBadge: SquareBadge? = null
     @Volatile private var myLastComment: String = ""
+    @Volatile private var lastBestMoveForUs: String = ""
     @Volatile private var pendingStablePlacement: String? = null
     @Volatile private var pendingStableCount: Int = 0
     @Volatile private var geminiApiKey: String = ""
@@ -504,6 +505,7 @@ class OverlayService : Service() {
         mySquareBadge = null
         oppSquareBadge = null
         myLastComment = ""
+        lastBestMoveForUs = ""
         lastSig = 0L
         lastFenAnalyzed = ""
         lastAnalysis = null
@@ -611,7 +613,7 @@ class OverlayService : Service() {
                             val sr = if (det.flipped) 7 - br else br
                             val sc = if (det.flipped) 7 - bc else bc
                             destScreen = sc to sr
-                            moveCtx = moveInfo.second
+                            moveCtx = moveInfo.second.copy(prevBestMoveUci = lastBestMoveForUs)
                             val mWhite = moveCtx.movedPiece in 'A'..'Z'
                             movedIsWhite = mWhite
                             movedWasMine = (mWhite == (mySide == 'w'))
@@ -677,7 +679,7 @@ class OverlayService : Service() {
         if (snap.isCleanMove && snap.destScreen != null && snap.movedWasMine) {
             mySquareBadge = SquareBadge(snap.destScreen, effectiveQuality)
             updateQualityIcon(effectiveQuality.drawableName)
-            statusTitle.text = "${effectiveQuality.label} (${"%+.2f".format(res.evalCp / 100.0)})"
+            statusTitle.text = "${effectiveQuality.label} (${"%+.2f".format(-res.evalCp / 100.0)})"
             val localMsg = CommentaryGenerator.buildSmartLocal(effectiveRes, snap.moveCtx)
             myLastComment = localMsg
             coachChatText.text = localMsg
@@ -694,6 +696,13 @@ class OverlayService : Service() {
                     }
                 }
             }
+        }
+
+        // Remember Stockfish's best move when it is OUR turn so next move's commentary can compare against it
+        val mySideChar = if (snap.flipped) 'b' else 'w'
+        val fenTurn = snap.fen.split(" ").getOrNull(1)?.firstOrNull()
+        if (fenTurn == mySideChar && res.bestMoveUci.length >= 4) {
+            lastBestMoveForUs = res.bestMoveUci
         }
 
         // Optional AI refinement for opponent psychology arrow (picks from verified Stockfish candidates)
