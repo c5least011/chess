@@ -26,7 +26,6 @@ class HighlightCanvasView(context: Context) : View(context) {
     private var ourThreatArrow: MoveArrow? = null
     private var psychArrow: MoveArrow? = null
 
-    // Persistent per-side badges: kept on screen until that side makes its NEXT move
     private var myBadge: SquareBadge? = null
     private var oppBadge: SquareBadge? = null
     private var showBorder = false
@@ -34,6 +33,7 @@ class HighlightCanvasView(context: Context) : View(context) {
     private var flagShowBadge = true
     private var flagShowSuggestion = true
     private var flagShowThreat = true
+    private var flagShowPsych = true
 
     private val iconCache = mutableMapOf<MoveQuality, Bitmap?>()
 
@@ -45,7 +45,7 @@ class HighlightCanvasView(context: Context) : View(context) {
 
     private val bestPaint = arrowPaint(Color.argb(230, 0, 210, 90), dashed = false)
     private val threatPaint = arrowPaint(Color.argb(230, 255, 45, 85), dashed = false)
-    private val psychPaint = arrowPaint(Color.argb(225, 255, 195, 0), dashed = true)
+    private val psychPaint = arrowPaint(Color.argb(235, 255, 195, 0), dashed = true)
     private val ourThreatPaint = arrowPaint(Color.argb(225, 0, 212, 255), dashed = true)
 
     private fun arrowPaint(color: Int, dashed: Boolean) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -86,6 +86,7 @@ class HighlightCanvasView(context: Context) : View(context) {
         showBadge: Boolean,
         showSuggestion: Boolean,
         showThreat: Boolean,
+        showPsych: Boolean = true,
         drawBoardBorder: Boolean = false
     ) {
         boardBounds = bounds
@@ -98,14 +99,21 @@ class HighlightCanvasView(context: Context) : View(context) {
         flagShowBadge = showBadge
         flagShowSuggestion = showSuggestion
         flagShowThreat = showThreat
+        flagShowPsych = showPsych
         showBorder = drawBoardBorder
         postInvalidate()
     }
 
-    fun setVisibilityFlags(showBadge: Boolean, showSuggestion: Boolean, showThreat: Boolean) {
+    fun setVisibilityFlags(
+        showBadge: Boolean,
+        showSuggestion: Boolean,
+        showThreat: Boolean,
+        showPsych: Boolean = flagShowPsych
+    ) {
         flagShowBadge = showBadge
         flagShowSuggestion = showSuggestion
         flagShowThreat = showThreat
+        flagShowPsych = showPsych
         postInvalidate()
     }
 
@@ -148,16 +156,18 @@ class HighlightCanvasView(context: Context) : View(context) {
         val cellW = rect.width() / 8f
         val cellH = rect.height() / 8f
 
-        // 1. Suggestion & Threat square tints
+        // 1. Suggestion, Threat & Psychology square tints
         if (flagShowSuggestion) {
             bestArrow?.let {
                 val c = Color.rgb(0, 210, 90)
                 tintSquare(canvas, squareRect(rect, cellW, cellH, it.fromFile, it.fromRank), c, 55, 160)
                 tintSquare(canvas, squareRect(rect, cellW, cellH, it.toFile, it.toRank), c, 80, 200)
             }
+        }
+        if (flagShowPsych) {
             psychArrow?.let {
                 val c = Color.rgb(255, 195, 0)
-                tintSquare(canvas, squareRect(rect, cellW, cellH, it.toFile, it.toRank), c, 60, 170)
+                tintSquare(canvas, squareRect(rect, cellW, cellH, it.toFile, it.toRank), c, 65, 185)
             }
         }
         if (flagShowThreat) {
@@ -171,7 +181,7 @@ class HighlightCanvasView(context: Context) : View(context) {
             }
         }
 
-        // 2. Persistent per-side Analyze square tints (both my move and opponent move stay visible!)
+        // 2. Analyze square tints (only our badge is set by OverlayService)
         if (flagShowBadge) {
             oppBadge?.let {
                 tintSquare(canvas, squareRect(rect, cellW, cellH, it.square.first, it.square.second), it.quality.colorInt, 90, 225)
@@ -184,6 +194,8 @@ class HighlightCanvasView(context: Context) : View(context) {
         // 3. Arrows
         if (flagShowSuggestion) {
             bestArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, bestPaint) }
+        }
+        if (flagShowPsych) {
             psychArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, psychPaint) }
         }
         if (flagShowThreat) {
@@ -191,7 +203,7 @@ class HighlightCanvasView(context: Context) : View(context) {
             ourThreatArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, ourThreatPaint) }
         }
 
-        // 4. Persistent per-side icon badges on square corners
+        // 4. Icon badges on square corners
         if (flagShowBadge) {
             oppBadge?.let { drawBadgeIcon(canvas, rect, cellW, cellH, it) }
             myBadge?.let { drawBadgeIcon(canvas, rect, cellW, cellH, it) }

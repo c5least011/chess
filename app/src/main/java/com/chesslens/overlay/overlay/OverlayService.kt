@@ -28,18 +28,30 @@ import androidx.core.app.NotificationCompat
 import com.chesslens.overlay.chess.GameTracker
 import com.chesslens.overlay.chess.OpeningBook
 import com.chesslens.overlay.engine.CommentaryGenerator
-import com.chesslens.overlay.engine.MoveContext
 import com.chesslens.overlay.engine.EngineConfig
+import com.chesslens.overlay.engine.MoveContext
 import com.chesslens.overlay.engine.StockfishEngine
 import com.chesslens.overlay.model.AnalysisResult
 import com.chesslens.overlay.model.ArrowKind
 import com.chesslens.overlay.model.MoveArrow
 import com.chesslens.overlay.model.MoveQuality
 import com.chesslens.overlay.vision.BoardRecognizer
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.math.abs
 
 class OverlayService : Service() {
+
+    private data class MoveSnapshot(
+        val fen: String,
+        val flipped: Boolean,
+        val destScreen: Pair<Int, Int>?,
+        val movedWasMine: Boolean,
+        val isBookMove: Boolean,
+        val isCleanMove: Boolean,
+        val moveCtx: MoveContext
+    )
 
     private lateinit var wm: WindowManager
     private lateinit var highlightView: HighlightCanvasView
@@ -60,6 +72,9 @@ class OverlayService : Service() {
     private var engine: StockfishEngine? = null
     private val tracker = GameTracker()
 
+    private val latestAnalyzeReqId = AtomicLong(0L)
+    private val moveSnapshots = ConcurrentHashMap<Long, MoveSnapshot>()
+
     @Volatile private var running = true
     @Volatile private var isObserving = true
     @Volatile private var toggleAnalyzeBadge = true
@@ -76,16 +91,11 @@ class OverlayService : Service() {
     @Volatile private var lastFlipped: Boolean = false
     @Volatile private var lastAnalysis: AnalysisResult? = null
     @Volatile private var prevBoardGrid: Array<CharArray>? = null
-    @Volatile private var lastActualMoveToScreen: Pair<Int, Int>? = null
-    @Volatile private var lastMovedWasMine: Boolean = true
-    @Volatile private var lastMoveWasBook: Boolean = false
     @Volatile private var mySquareBadge: SquareBadge? = null
     @Volatile private var oppSquareBadge: SquareBadge? = null
     @Volatile private var myLastComment: String = ""
-    @Volatile private var oppLastComment: String = ""
-    @Volatile private var lastMovedIsWhite: Boolean? = null
-    @Volatile private var lastMoveIsSacrifice: Boolean = false
-    @Volatile private var lastMoveCtx: MoveContext = MoveContext()
+    @Volatile private var pendingStablePlacement: String? = null
+    @Volatile private var pendingStableCount: Int = 0
     @Volatile private var geminiApiKey: String = ""
     @Volatile private var useAiCommentary: Boolean = false
 
@@ -129,12 +139,10 @@ class OverlayService : Service() {
         setupHighlightLayer()
         setupFloatingPanel()
 
-        // Initialize heavy ONNX + Stockfish on background thread so UI never freezes
         thread(isDaemon = true) {
             runCatching {
                 recognizer = BoardRecognizer(this)
                 engine = StockfishEngine(this) { res ->
-                    lastAnalysis = res
                     mainHandler.post { renderAnalysis(res) }
                 }
                 mainHandler.post {
@@ -455,27 +463,10 @@ class OverlayService : Service() {
                     true -> "Phe: Đen"
                 }
                 saveSettings()
-                lastSig = 0L
-                lastFenAnalyzed = ""
+                resetGameState(clearTracker = true)
             },
             chipBtn("Reset ván", Color.rgb(75, 58, 58)) {
-                tracker.reset()
-                OpeningBook.reset()
-                mySquareBadge = null
-                oppSquareBadge = null
-                myLastComment = ""
-                oppLastComment = ""
-                lastMovedIsWhite = null
-                lastMoveIsSacrifice = false
-                lastMoveWasBook = false
-                engine?.resetEvalHistory()
-                lastSig = 0L
-                lastFenAnalyzed = ""
-                lastAnalysis = null
-                prevBoardGrid = null
-                lastActualMoveToScreen = null
-                lastMoveCtx = MoveContext()
-                highlightView.clearHighlights()
+                resetGameState(clearTracker = true)
                 coachChatText.text = "Đã reset ván."
                 statusTitle.text = "Đã reset lịch sử ván"
             }
@@ -502,6 +493,24 @@ class OverlayService : Service() {
         ))
 
         return root
+    }
+
+    private fun resetGameState(clearTracker: Boolean) {
+        if (clearTracker) tracker.reset()
+        OpeningBook.reset()
+        engine?.resetEvalHistory()
+        latestAnalyzeReqId.incrementAndGet()
+        moveSnapshots.clear()
+        mySquareBadge = null
+        oppSquareBadge = null
+        myLastComment = ""
+        lastSig = 0L
+        lastFenAnalyzed = ""
+        lastAnalysis = null
+        prevBoardGrid = null
+        pendingStablePlacement = null
+        pendingStableCount = 0
+        mainHandler.post { highlightView.clearHighlights() }
     }
 
     private fun startWorkerLoop() {
@@ -537,78 +546,167 @@ class OverlayService : Service() {
             if (det != null) {
                 lastRect = det.boardRect
                 lastFlipped = det.flipped
-                lastSig = rec.boardSignature(bmp, det.boardRect)
+                val detPlacement = tracker.placementOf(det.board)
                 val mySide = if (det.flipped) 'b' else 'w'
-                val track = tracker.update(det.board, det.conf, mySide)
-                val curGrid = track.state.board
-                val oldGrid = prevBoardGrid
-                if (oldGrid != null && track.changed) {
-                    val moveInfo = extractMoveContext(oldGrid, curGrid, track.state.turn, track.state.toFen(mySide))
-                    if (moveInfo != null) {
-                        val (br, bc) = moveInfo.first
-                        val sr = if (det.flipped) 7 - br else br
-                        val sc = if (det.flipped) 7 - bc else bc
-                        lastActualMoveToScreen = sc to sr
-                        lastMoveCtx = moveInfo.second
-                        val movedPieceChar = moveInfo.second.movedPiece
-                        val movedIsWhite = movedPieceChar in 'A'..'Z'
-                        lastMovedIsWhite = movedIsWhite
-                        lastMovedWasMine = (movedIsWhite == (mySide == 'w'))
-                        lastMoveIsSacrifice = isMoveSacrifice(
-                            oldGrid, curGrid, moveInfo.first, movedIsWhite, moveInfo.second.capturedPiece
-                        )
-                        lastMoveWasBook = OpeningBook.recordAndIsBook(moveInfo.second.lastMoveUci)
+
+                // Fast path: strict 1-PLY legal move commits immediately with zero lag
+                val strict1 = if (tracker.hasState()) tracker.tryMatch1Ply(det.board, det.conf) else null
+                val track = if (strict1 != null) {
+                    pendingStablePlacement = null
+                    pendingStableCount = 0
+                    lastSig = rec.boardSignature(bmp, det.boardRect)
+                    strict1
+                } else {
+                    val peek = tracker.peekMode(det.board)
+                    if (peek == "SAME") {
+                        pendingStablePlacement = null
+                        pendingStableCount = 0
+                        lastSig = rec.boardSignature(bmp, det.boardRect)
+                        null
+                    } else {
+                        // Require 2 consecutive identical frames before committing START / NEW_GAME / CNN / 2-PLY
+                        if (pendingStablePlacement == detPlacement) {
+                            pendingStableCount++
+                        } else {
+                            pendingStablePlacement = detPlacement
+                            pendingStableCount = 1
+                        }
+                        if (pendingStableCount < 2) {
+                            bmp.recycle()
+                            Thread.sleep(240)
+                            continue
+                        }
+                        pendingStablePlacement = null
+                        pendingStableCount = 0
+                        lastSig = rec.boardSignature(bmp, det.boardRect)
+                        tracker.update(det.board, det.conf, mySide)
                     }
                 }
-                prevBoardGrid = Array(8) { r -> curGrid[r].clone() }
 
-                val fen = track.state.toFen(track.state.turn)
-                if (fen != lastFenAnalyzed) {
-                    lastFenAnalyzed = fen
-                    val sideLabel = if (det.flipped) "Đen" else "Trắng"
-                    mainHandler.post {
-                        sideInfoView.text = "Phe: $sideLabel • Track: ${track.mode} • ${det.pieceCount} quân"
+                if (track != null) {
+                    val curGrid = track.state.board
+                    val oldGrid = prevBoardGrid
+                    val isNewGame = (track.mode == "START" || track.mode == "NEW_GAME")
+                    if (isNewGame) {
+                        resetGameState(clearTracker = false)
+                        prevBoardGrid = Array(8) { r -> curGrid[r].clone() }
+                        mainHandler.post {
+                            statusTitle.text = "Ván mới sẵn sàng"
+                            coachChatText.text = "Mở bàn cờ để phân tích."
+                        }
                     }
-                    engine?.analyze(fen, config, det.flipped, lastMovedIsWhite, lastMoveCtx.movedPiece, lastMoveCtx.capturedPiece, lastMoveIsSacrifice)
+
+                    val isCleanMove = (track.mode == "1-PLY") && oldGrid != null && track.changed
+                    var destScreen: Pair<Int, Int>? = null
+                    var movedWasMine = false
+                    var movedIsWhite: Boolean? = null
+                    var moveCtx = MoveContext()
+                    var isSac = false
+                    var isBook = false
+
+                    if (isCleanMove && oldGrid != null) {
+                        val moveInfo = extractMoveContext(oldGrid, curGrid, track.state.turn, track.state.toFen(track.state.turn))
+                        if (moveInfo != null) {
+                            val (br, bc) = moveInfo.first
+                            val sr = if (det.flipped) 7 - br else br
+                            val sc = if (det.flipped) 7 - bc else bc
+                            destScreen = sc to sr
+                            moveCtx = moveInfo.second
+                            val mWhite = moveCtx.movedPiece in 'A'..'Z'
+                            movedIsWhite = mWhite
+                            movedWasMine = (mWhite == (mySide == 'w'))
+                            isSac = isMoveSacrifice(oldGrid, curGrid, moveInfo.first, mWhite, moveCtx.capturedPiece)
+                            isBook = OpeningBook.recordAndIsBook(moveCtx.lastMoveUci)
+                        }
+                    }
+                    prevBoardGrid = Array(8) { r -> curGrid[r].clone() }
+
+                    val fen = track.state.toFen(track.state.turn)
+                    if (fen != lastFenAnalyzed) {
+                        lastFenAnalyzed = fen
+                        val reqId = latestAnalyzeReqId.incrementAndGet()
+                        moveSnapshots[reqId] = MoveSnapshot(
+                            fen = fen,
+                            flipped = det.flipped,
+                            destScreen = destScreen,
+                            movedWasMine = movedWasMine,
+                            isBookMove = isBook,
+                            isCleanMove = isCleanMove,
+                            moveCtx = moveCtx
+                        )
+                        // Trim old snapshots to prevent unbounded growth
+                        if (moveSnapshots.size > 16) {
+                            val minKeep = reqId - 8
+                            moveSnapshots.keys.removeAll { it < minKeep }
+                        }
+
+                        val sideLabel = if (det.flipped) "Đen" else "Trắng"
+                        mainHandler.post {
+                            sideInfoView.text = "Phe: $sideLabel • Track: ${track.mode} • ${det.pieceCount} quân"
+                        }
+                        engine?.analyze(
+                            requestId = reqId,
+                            fen = fen,
+                            config = config,
+                            flipped = det.flipped,
+                            movedWasWhite = movedIsWhite,
+                            movedPiece = moveCtx.movedPiece,
+                            capturedPiece = moveCtx.capturedPiece,
+                            isSacrifice = isSac,
+                            isCleanMove = isCleanMove
+                        )
+                    }
                 }
             }
             bmp.recycle()
-            Thread.sleep(300)
+            Thread.sleep(280)
         }
     }
 
     private fun renderAnalysis(res: AnalysisResult) {
         val rect = lastRect ?: return
-        val effectiveQuality = if (lastMoveWasBook) MoveQuality.BOOK else res.quality
+        // Discard stale results from superseded searches
+        if (res.requestId != latestAnalyzeReqId.get()) return
+        val snap = moveSnapshots[res.requestId] ?: return
+
+        lastAnalysis = res
+        val effectiveQuality = if (snap.isBookMove) MoveQuality.BOOK else res.quality
         val effectiveRes = res.copy(quality = effectiveQuality)
 
-        val sq = lastActualMoveToScreen
-        val ctxSnapshot = lastMoveCtx.copy(fen = lastFenAnalyzed)
-        val isMine = lastMovedWasMine
-        // Badge, quality icon, coach icon, status title, and commentary strictly update ONLY on OUR moves
-        if (sq != null && isMine) {
-            mySquareBadge = SquareBadge(sq, effectiveQuality)
+        // Badge, quality icon, coach icon, status title, and commentary strictly update ONLY on OUR clean 1-PLY moves
+        if (snap.isCleanMove && snap.destScreen != null && snap.movedWasMine) {
+            mySquareBadge = SquareBadge(snap.destScreen, effectiveQuality)
             updateQualityIcon(effectiveQuality.drawableName)
-            statusTitle.text = "${effectiveQuality.label} (${"%.2f".format(res.evalCp / 100.0)})"
-            val localMsg = CommentaryGenerator.buildSmartLocal(effectiveRes, ctxSnapshot)
+            statusTitle.text = "${effectiveQuality.label} (${"%+.2f".format(res.evalCp / 100.0)})"
+            val localMsg = CommentaryGenerator.buildSmartLocal(effectiveRes, snap.moveCtx)
             myLastComment = localMsg
             coachChatText.text = localMsg
-            if (useAiCommentary && geminiApiKey.isNotBlank() && toggleCommentary && !lastMoveWasBook) {
+            if (useAiCommentary && geminiApiKey.isNotBlank() && toggleCommentary && !snap.isBookMove) {
+                val reqSnap = res.requestId
+                val keySnap = geminiApiKey
                 thread(isDaemon = true) {
-                    val aiMsg = CommentaryGenerator.buildWithOptionalAi(effectiveRes, ctxSnapshot, geminiApiKey)
+                    val aiMsg = CommentaryGenerator.buildWithOptionalAi(effectiveRes, snap.moveCtx, keySnap)
                     mainHandler.post {
-                        myLastComment = aiMsg
-                        coachChatText.text = aiMsg
+                        if (latestAnalyzeReqId.get() == reqSnap) {
+                            myLastComment = aiMsg
+                            coachChatText.text = aiMsg
+                        }
                     }
                 }
             }
         }
-        // Lightweight low-token AI opponent psychology prediction (~40 tokens) -> draws amber arrow
-        if (config.humanPsychMode && geminiApiKey.isNotBlank()) {
-            val fenSnap = lastFenAnalyzed
-            val flpSnap = lastFlipped
+
+        // Optional AI refinement for opponent psychology arrow (picks from verified Stockfish candidates)
+        if (config.humanPsychMode && geminiApiKey.isNotBlank() && res.psychCandidates.isNotEmpty()) {
+            val reqSnap = res.requestId
+            val fenSnap = snap.fen
+            val flpSnap = snap.flipped
+            val candsSnap = res.psychCandidates
+            val keySnap = geminiApiKey
             thread(isDaemon = true) {
-                val pred = CommentaryGenerator.predictOpponentPsychAi(fenSnap, res.bestMoveUci, res.threatUci, geminiApiKey)
+                val pred = CommentaryGenerator.predictOpponentPsychAi(
+                    fenSnap, res.bestMoveUci, res.threatUci, candsSnap, keySnap
+                )
                 if (pred != null) {
                     val (mUci, _) = pred
                     val ff = mUci[0] - 'a'; val fr = mUci[1] - '1'
@@ -619,8 +717,10 @@ class OverlayService : Service() {
                         MoveArrow(7 - ff, fr, 7 - tf, tr, ArrowKind.PSYCH_TRAP)
                     }
                     mainHandler.post {
-                        lastAnalysis = lastAnalysis?.copy(psychArrow = arrow, psychMoveUci = mUci)
-                        refreshOverlayFlags()
+                        if (latestAnalyzeReqId.get() == reqSnap) {
+                            lastAnalysis = lastAnalysis?.copy(psychArrow = arrow, psychMoveUci = mUci)
+                            refreshOverlayFlags()
+                        }
                     }
                 }
             }
@@ -637,6 +737,7 @@ class OverlayService : Service() {
             showBadge = toggleAnalyzeBadge && (mySquareBadge != null || oppSquareBadge != null),
             showSuggestion = toggleSuggestion,
             showThreat = toggleThreat,
+            showPsych = config.humanPsychMode,
             drawBoardBorder = showBoardBorder
         )
     }
@@ -645,7 +746,9 @@ class OverlayService : Service() {
         val rect = lastRect
         val res = lastAnalysis
         if (rect == null || res == null) {
-            highlightView.setVisibilityFlags(toggleAnalyzeBadge, toggleSuggestion, toggleThreat)
+            highlightView.setVisibilityFlags(
+                toggleAnalyzeBadge, toggleSuggestion, toggleThreat, config.humanPsychMode
+            )
             return
         }
         highlightView.updateLayerState(
@@ -659,15 +762,11 @@ class OverlayService : Service() {
             showBadge = toggleAnalyzeBadge && (mySquareBadge != null || oppSquareBadge != null),
             showSuggestion = toggleSuggestion,
             showThreat = toggleThreat,
+            showPsych = config.humanPsychMode,
             drawBoardBorder = showBoardBorder
         )
     }
 
-    /**
-     * Finds the real destination square (board row, col) of the move that was just played
-     * by comparing the previous board state to the current board state.
-     * Completely independent of engine suggestion arrows.
-     */
     private fun extractMoveContext(
         oldGrid: Array<CharArray>,
         newGrid: Array<CharArray>,
@@ -738,13 +837,6 @@ class OverlayService : Service() {
         'p' -> 1; 'n' -> 3; 'b' -> 3; 'r' -> 5; 'q' -> 9; else -> 0
     }
 
-    /**
-     * Checks whether the move genuinely offers a material sacrifice:
-     * 1. Moved piece lands on a square attacked by a strictly cheaper enemy piece, OR
-     * 2. Moved piece lands undefended while attacked by any enemy piece, OR
-     * 3. Any higher-value friendly piece (N/B/R/Q) is newly left hanging/attacked by a cheaper piece
-     *    without capturing equal-or-higher value immediately.
-     */
     private fun isMoveSacrifice(
         oldGrid: Array<CharArray>,
         newGrid: Array<CharArray>,
@@ -761,12 +853,10 @@ class OverlayService : Service() {
         val minOppAttacker = minAttackerValue(newGrid, dr, dc, !movedIsWhite)
         val defended = minAttackerValue(newGrid, dr, dc, movedIsWhite) < 99
 
-        // Direct sacrifice on destination square (ignoring simple equal pawn trade)
         if (minOppAttacker < 99) {
             if (minOppAttacker < mVal && cVal < mVal) return true
             if (!defended && mVal >= 3 && cVal < mVal) return true
         }
-        // Indirect sacrifice: another friendly piece (N/B/R/Q) is attacked by cheaper enemy or undefended
         for (r in 0..7) {
             for (c in 0..7) {
                 if (r == dr && c == dc) continue
@@ -796,16 +886,12 @@ class OverlayService : Service() {
                 }
             }
         }
-        // Pawns
         val pRow = if (byWhite) tr + 1 else tr - 1
         check(pRow, tc - 1, 'p'); check(pRow, tc + 1, 'p')
-        // Knights
         for ((dr, dc) in arrayOf(-2 to -1, -2 to 1, -1 to -2, -1 to 2, 1 to -2, 1 to 2, 2 to -1, 2 to 1)) {
             check(tr + dr, tc + dc, 'n')
         }
-        // Kings
         for (dr in -1..1) for (dc in -1..1) if (dr != 0 || dc != 0) check(tr + dr, tc + dc, 'k')
-        // Sliding R/Q (orthogonal) & B/Q (diagonal)
         fun scan(dr: Int, dc: Int, p1: Char, p2: Char) {
             var r = tr + dr; var c = tc + dc
             while (r in 0..7 && c in 0..7) {
@@ -823,13 +909,6 @@ class OverlayService : Service() {
         scan(-1, 0, 'r', 'q'); scan(1, 0, 'r', 'q'); scan(0, -1, 'r', 'q'); scan(0, 1, 'r', 'q')
         scan(-1, -1, 'b', 'q'); scan(-1, 1, 'b', 'q'); scan(1, -1, 'b', 'q'); scan(1, 1, 'b', 'q')
         return minV
-    }
-
-    private fun formatDualComment(): String {
-        val parts = mutableListOf<String>()
-        if (myLastComment.isNotBlank()) parts.add("Ta: $myLastComment")
-        if (oppLastComment.isNotBlank()) parts.add("Địch: $oppLastComment")
-        return if (parts.isEmpty()) "Mở bàn cờ để phân tích." else parts.joinToString("\n")
     }
 
     private fun switchTab(index: Int) {

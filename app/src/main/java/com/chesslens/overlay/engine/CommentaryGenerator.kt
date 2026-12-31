@@ -46,7 +46,6 @@ object CommentaryGenerator {
         }
         val betterNote = if (res.bestMoveUci.length >= 4 && res.bestMoveUci != mv) " Nên đi ${res.bestMoveUci}." else ""
 
-        // Mate cases first
         if (res.mateIn != null) {
             return clip36(if (res.mateIn > 0) {
                 "Sát cục! Chiếu hết sau ${res.mateIn} nước — tiếp tục với ${res.bestMoveUci}."
@@ -55,7 +54,6 @@ object CommentaryGenerator {
             })
         }
 
-        // Special moves
         if (ctx.isCastle) {
             return clip36("Nhập thành an toàn, mở Xe")
         }
@@ -63,7 +61,6 @@ object CommentaryGenerator {
             return clip36("Phong cấp ưu thế (${"%+.1f".format(res.evalCp / 100.0)})")
         }
 
-        // Quality + tactical context
         val out = when (res.quality) {
             MoveQuality.BOOK -> "Nước đi khai cuộc theo sách giáo khoa ($mv)."
             MoveQuality.BRILLIANT -> {
@@ -107,10 +104,6 @@ object CommentaryGenerator {
         return clip36(out)
     }
 
-    /**
-     * Optional AI short commentary via Gemini REST API (zero extra Gradle deps).
-     * Falls back cleanly to [buildSmartLocal] when apiKey is blank or network fails.
-     */
     fun buildWithOptionalAi(res: AnalysisResult, ctx: MoveContext, apiKey: String): String {
         val local = buildSmartLocal(res, ctx)
         if (apiKey.isBlank()) return local
@@ -180,16 +173,19 @@ object CommentaryGenerator {
     }
 
     /**
-     * Ultra-low-token AI opponent psychology prediction using Gemini Flash Lite (~40 tokens).
-     * Returns Pair(uciMove, shortReason) predicting the opponent's most likely human response/trap.
+     * Ultra-low-token AI opponent psychology picker using Gemini Flash Lite (~25 tokens).
+     * Picks the single most human-like / trap-prone reply from verified Stockfish candidates.
      */
     fun predictOpponentPsychAi(
         fen: String,
         bestMove: String,
         oppReply: String,
+        candidates: List<String>,
         apiKey: String
     ): Pair<String, String>? {
-        if (apiKey.isBlank() || fen.isBlank()) return null
+        if (apiKey.isBlank() || candidates.isEmpty()) return null
+        val cleanCands = candidates.filter { it.length >= 4 }.distinct()
+        if (cleanCands.isEmpty()) return null
         return try {
             val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-lite:generateContent?key=$apiKey")
             val conn = (url.openConnection() as HttpURLConnection).apply {
@@ -199,7 +195,8 @@ object CommentaryGenerator {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             }
-            val prompt = "FEN:$fen Best:$bestMove OppSF:$oppReply. Đoán 1 nước đối thủ dễ đi theo tâm lí người (ưu tiên nước tự nhiên hoặc dễ sập bẫy). Trả ONLY JSON: {\"m\":\"uci4\",\"r\":\"<=8 từ\"}"
+            val listStr = cleanCands.joinToString(",")
+            val prompt = "FEN:$fen Best:$bestMove OppSF:$oppReply. Trong danh sách [$listStr], chọn ĐÚNG 1 nước người thường dễ đi nhất theo tâm lí (ưu tiên phản xạ tự nhiên/dễ sập bẫy). Trả ONLY JSON: {\"m\":\"<uci>\",\"r\":\"<=6 từ\"}"
             val body = JSONObject().apply {
                 put("contents", JSONArray().put(
                     JSONObject().put("parts", JSONArray().put(
@@ -207,8 +204,8 @@ object CommentaryGenerator {
                     ))
                 ))
                 put("generationConfig", JSONObject().apply {
-                    put("maxOutputTokens", 48)
-                    put("temperature", 0.3)
+                    put("maxOutputTokens", 36)
+                    put("temperature", 0.2)
                 })
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
@@ -228,7 +225,7 @@ object CommentaryGenerator {
                     val obj = JSONObject(raw.substring(start, end + 1))
                     val m = obj.optString("m", "").trim().lowercase()
                     val r = obj.optString("r", "").trim()
-                    if (m.length >= 4 && m[0] in 'a'..'h' && m[1] in '1'..'8' && m[2] in 'a'..'h' && m[3] in '1'..'8') {
+                    if (cleanCands.any { it.startsWith(m.take(4)) } && m.length >= 4) {
                         m.take(4) to r
                     } else null
                 } else null

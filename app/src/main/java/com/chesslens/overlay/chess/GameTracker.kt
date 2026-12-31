@@ -1,7 +1,5 @@
 package com.chesslens.overlay.chess
 
-import kotlin.math.abs
-
 /**
  * Legal-move chess state tracker combined with CNN board detections.
  * Tracks exact turn, castling rights, en passant, and prevents single-square glitches
@@ -47,13 +45,37 @@ class GameTracker {
     data class TrackResult(
         val state: State,
         val changed: Boolean,
-        val mode: String // "START" | "SAME" | "1-PLY" | "2-PLY" | "CNN"
+        val mode: String // "START" | "NEW_GAME" | "SAME" | "1-PLY" | "2-PLY" | "CNN"
     )
 
     private var current: State? = null
 
     fun reset() {
         current = null
+    }
+
+    fun hasState(): Boolean = current != null
+
+    fun currentPlacement(): String? = current?.placement()
+
+    /**
+     * Checks how the detected board compares against current state without mutating state.
+     * Used by OverlayService to require 2-frame stability before accepting noisy CNN/NEW_GAME jumps.
+     */
+    fun peekMode(detBoard: Array<CharArray>): String {
+        val detPlacement = placementOf(detBoard)
+        if (detPlacement == START_PLACEMENT) {
+            return if (current == null || placementOf(current!!.board) != START_PLACEMENT || current!!.turn != 'w') {
+                "START"
+            } else {
+                "SAME"
+            }
+        }
+        val cur = current ?: return "CNN"
+        val curDiffs = diffSquares(cur.board, detBoard)
+        if (curDiffs.isEmpty()) return "SAME"
+        if (curDiffs.size >= 8) return "NEW_GAME"
+        return "CHECK"
     }
 
     fun update(detBoard: Array<CharArray>, detConf: Array<FloatArray>, mySide: Char): TrackResult {
@@ -74,6 +96,20 @@ class GameTracker {
                 return TrackResult(cur, changed = false, mode = "SAME")
             }
 
+            // Completely different board (new game / switched puzzle)
+            if (curDiffs.size >= 8) {
+                val synced = State(
+                    board = copyBoard(detBoard),
+                    turn = mySide,
+                    castling = inferCastling(detBoard),
+                    epRow = -1,
+                    epCol = -1,
+                    fullmove = 1
+                )
+                current = synced
+                return TrackResult(synced, changed = true, mode = "NEW_GAME")
+            }
+
             // 1) Try 1-ply legal move from current state
             val moves1 = generateLegalMoves(cur)
             var best1: MoveResult? = null
@@ -87,13 +123,12 @@ class GameTracker {
                     best1 = m
                 }
             }
-            if (best1 != null && (best1Diffs == 0 || (best1Diffs == 1 && best1Weight < 0.72f))) {
+            if (best1 != null && (best1Diffs == 0 || (best1Diffs == 1 && best1Weight < 0.65f))) {
                 current = best1.state
                 return TrackResult(best1.state, changed = true, mode = "1-PLY")
             }
 
             // 2) Try 2-ply legal sequence (both players moved between captures)
-            // Filter 1st-ply moves that touch at least one square that changed since cur
             var best2: State? = null
             var best2Diffs = Int.MAX_VALUE
             var best2Weight = Float.MAX_VALUE
@@ -111,13 +146,13 @@ class GameTracker {
                     }
                 }
             }
-            if (best2 != null && (best2Diffs == 0 || (best2Diffs == 1 && best2Weight < 0.72f))) {
+            if (best2 != null && (best2Diffs == 0 || (best2Diffs == 1 && best2Weight < 0.65f))) {
                 current = best2
                 return TrackResult(best2, changed = true, mode = "2-PLY")
             }
         }
 
-        // 3) Mid-game start / new game / takeback: resync directly from CNN
+        // 3) Mid-game start / takeback / desync: resync directly from CNN
         val synced = State(
             board = copyBoard(detBoard),
             turn = mySide,
@@ -130,19 +165,35 @@ class GameTracker {
         return TrackResult(synced, changed = true, mode = "CNN")
     }
 
-    private fun startState(): State {
-        val rows = arrayOf(
-            "rnbqkbnr", "pppppppp", "........", "........",
-            "........", "........", "PPPPPPPP", "RNBQKBNR"
-        )
-        val b = Array(8) { r -> CharArray(8) { c -> rows[r][c] } }
-        return State(b, 'w', "KQkq", -1, -1, 1)
+    /**
+     * Tries ONLY a strict 1-ply legal match without mutating state unless matched.
+     */
+    fun tryMatch1Ply(detBoard: Array<CharArray>, detConf: Array<FloatArray>): TrackResult? {
+        val cur = current ?: return null
+        val curDiffs = diffSquares(cur.board, detBoard)
+        if (curDiffs.isEmpty()) return TrackResult(cur, changed = false, mode = "SAME")
+        if (curDiffs.size >= 8) return null
+
+        val moves1 = generateLegalMoves(cur)
+        var best1: MoveResult? = null
+        var best1Diffs = Int.MAX_VALUE
+        var best1Weight = Float.MAX_VALUE
+        for (m in moves1) {
+            val (cnt, w) = weightedDiff(m.state.board, detBoard, detConf)
+            if (cnt < best1Diffs || (cnt == best1Diffs && w < best1Weight)) {
+                best1Diffs = cnt
+                best1Weight = w
+                best1 = m
+            }
+        }
+        if (best1 != null && (best1Diffs == 0 || (best1Diffs == 1 && best1Weight < 0.65f))) {
+            current = best1.state
+            return TrackResult(best1.state, changed = true, mode = "1-PLY")
+        }
+        return null
     }
 
-    private fun copyBoard(b: Array<CharArray>): Array<CharArray> =
-        Array(8) { r -> b[r].copyOf() }
-
-    private fun placementOf(b: Array<CharArray>): String {
+    fun placementOf(b: Array<CharArray>): String {
         val sb = StringBuilder(72)
         for (r in 0..7) {
             var empty = 0
@@ -158,6 +209,18 @@ class GameTracker {
         }
         return sb.toString()
     }
+
+    private fun startState(): State {
+        val rows = arrayOf(
+            "rnbqkbnr", "pppppppp", "........", "........",
+            "........", "........", "PPPPPPPP", "RNBQKBNR"
+        )
+        val b = Array(8) { r -> CharArray(8) { c -> rows[r][c] } }
+        return State(b, 'w', "KQkq", -1, -1, 1)
+    }
+
+    private fun copyBoard(b: Array<CharArray>): Array<CharArray> =
+        Array(8) { r -> b[r].copyOf() }
 
     private fun inferCastling(b: Array<CharArray>): String {
         val sb = StringBuilder()
@@ -198,27 +261,23 @@ class GameTracker {
     private fun isEnemy(ch: Char, turn: Char) = if (turn == 'w') isBlack(ch) else isWhite(ch)
 
     private fun isSquareAttacked(b: Array<CharArray>, tr: Int, tc: Int, byWhite: Boolean): Boolean {
-        // Pawn attacks
         val pawnRow = if (byWhite) tr + 1 else tr - 1
         val pawnCh = if (byWhite) 'P' else 'p'
         if (pawnRow in 0..7) {
             if (tc - 1 >= 0 && b[pawnRow][tc - 1] == pawnCh) return true
             if (tc + 1 <= 7 && b[pawnRow][tc + 1] == pawnCh) return true
         }
-        // Knight attacks
         val knCh = if (byWhite) 'N' else 'n'
         for (d in KNIGHT_DIRS) {
             val r = tr + d[0]; val c = tc + d[1]
             if (r in 0..7 && c in 0..7 && b[r][c] == knCh) return true
         }
-        // King attacks
         val kCh = if (byWhite) 'K' else 'k'
         for (dr in -1..1) for (dc in -1..1) {
             if (dr == 0 && dc == 0) continue
             val r = tr + dr; val c = tc + dc
             if (r in 0..7 && c in 0..7 && b[r][c] == kCh) return true
         }
-        // Orthogonal sliders (Rook / Queen)
         val rCh = if (byWhite) 'R' else 'r'
         val qCh = if (byWhite) 'Q' else 'q'
         for (d in ROOK_DIRS) {
@@ -232,7 +291,6 @@ class GameTracker {
                 r += d[0]; c += d[1]
             }
         }
-        // Diagonal sliders (Bishop / Queen)
         val bCh = if (byWhite) 'B' else 'b'
         for (d in BISHOP_DIRS) {
             var r = tr + d[0]; var c = tc + d[1]
@@ -300,7 +358,6 @@ class GameTracker {
                         val promoR = if (turn == 'w') 0 else 7
                         val promos = if (turn == 'w') charArrayOf('Q', 'R', 'B', 'N') else charArrayOf('q', 'r', 'b', 'n')
 
-                        // Forward 1
                         val r1 = r + dir
                         if (r1 in 0..7 && b[r1][c] == '.') {
                             if (r1 == promoR) {
@@ -311,7 +368,6 @@ class GameTracker {
                             } else {
                                 val nb = copyBoard(b); nb[r][c] = '.'; nb[r1][c] = p
                                 tryAdd(nb, r, c, r1, c)
-                                // Forward 2
                                 val r2 = r + 2 * dir
                                 if (r == startR && b[r2][c] == '.') {
                                     val nb2 = copyBoard(b); nb2[r][c] = '.'; nb2[r2][c] = p
@@ -319,7 +375,6 @@ class GameTracker {
                                 }
                             }
                         }
-                        // Captures + En Passant
                         for (dc in intArrayOf(-1, 1)) {
                             val nc = c + dc
                             if (r1 !in 0..7 || nc !in 0..7) continue
@@ -336,7 +391,7 @@ class GameTracker {
                             } else if (r1 == st.epRow && nc == st.epCol) {
                                 val nb = copyBoard(b)
                                 nb[r][c] = '.'
-                                nb[r][nc] = '.' // remove captured pawn
+                                nb[r][nc] = '.'
                                 nb[r1][nc] = p
                                 tryAdd(nb, r, c, r1, nc)
                             }
@@ -377,7 +432,6 @@ class GameTracker {
                                 tryAdd(nb, r, c, nr, nc)
                             }
                         }
-                        // Castling
                         val homeR = if (turn == 'w') 7 else 0
                         val enemyWhite = (turn == 'b')
                         if (r == homeR && c == 4 && !isSquareAttacked(b, homeR, 4, enemyWhite)) {

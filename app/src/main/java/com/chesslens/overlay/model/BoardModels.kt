@@ -49,5 +49,9 @@ data class AnalysisResult(
     val threatArrow: MoveArrow? = null,
     val ourThreatArrow: MoveArrow? = null,
     val psychArrow: MoveArrow? = null,
-    val badgeSquare: Pair<Int, Int>? = null
+    val badgeSquare: Pair<Int, Int>? = null,
+    val requestId: Long = 0L,
+    val fen: String = "",
+    val isCleanMove: Boolean = false,
+    val psychCandidates: List<String> = emptyList()
 )

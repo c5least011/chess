@@ -29,13 +29,18 @@ class StockfishEngine(
 
     private val lock = Any()
     private var pendingFen: String? = null
+    private var pendingRequestId: Long = 0L
     private var pendingConfig: EngineConfig = EngineConfig()
     private var pendingFlipped: Boolean = false
     private var pendingMovedWasWhite: Boolean? = null
     private var pendingMovedPiece: Char = '.'
     private var pendingCapturedPiece: Char = '.'
     private var pendingIsSacrifice: Boolean = false
+    private var pendingIsCleanMove: Boolean = false
+
     private var activeSearch = false
+    private var activeFen: String = ""
+    private var activeRequestId: Long = 0L
     private var activeConfig: EngineConfig = EngineConfig()
     private var activeFlipped: Boolean = false
     private var activeTurnIsWhite: Boolean = true
@@ -43,8 +48,11 @@ class StockfishEngine(
     private var activeMovedPiece: Char = '.'
     private var activeCapturedPiece: Char = '.'
     private var activeIsSacrifice: Boolean = false
+    private var activeIsCleanMove: Boolean = false
+
     private var searchStartMs: Long = 0L
     private var lastWhiteEvalCp: Int? = null
+    private var lastBestGapCp: Int = 0
     private val pvMap = mutableMapOf<Int, Pair<Int, List<String>>>()
     private var activeMate: Int? = null
     @Volatile private var closed = false
@@ -74,22 +82,21 @@ class StockfishEngine(
                     if (line == "readyok") {
                         val fenToRun: String?
                         val cfg: EngineConfig
-                        val flp: Boolean
-                        val movedW: Boolean?
                         synchronized(lock) {
                             fenToRun = pendingFen
                             cfg = pendingConfig
-                            flp = pendingFlipped
-                            movedW = pendingMovedWasWhite
                             pendingFen = null
                             activeSearch = (fenToRun != null)
+                            activeFen = fenToRun ?: ""
+                            activeRequestId = pendingRequestId
                             searchStartMs = if (fenToRun != null) System.currentTimeMillis() else 0L
                             activeConfig = cfg
-                            activeFlipped = flp
-                            activeMovedWasWhite = movedW
+                            activeFlipped = pendingFlipped
+                            activeMovedWasWhite = pendingMovedWasWhite
                             activeMovedPiece = pendingMovedPiece
                             activeCapturedPiece = pendingCapturedPiece
                             activeIsSacrifice = pendingIsSacrifice
+                            activeIsCleanMove = pendingIsCleanMove
                             activeTurnIsWhite = fenToRun?.split(" ")?.getOrNull(1) != "b"
                             pvMap.clear()
                             activeMate = null
@@ -121,36 +128,52 @@ class StockfishEngine(
 
                             val pv1 = pvMap[1]
                             val pv2 = pvMap[2]
+                            val pv3 = pvMap[3]
                             val rawEvalCp = pv1?.first ?: 0
-                            val pvGap = if (pv2 != null) rawEvalCp - pv2.first else 0
+                            val curGapCp = if (pv2 != null) (rawEvalCp - pv2.first).coerceAtLeast(0) else 0
                             val threat = pv1?.second?.getOrNull(1) ?: ""
                             val ourThreat = pv1?.second?.getOrNull(2) ?: ""
-                            val psych = if (activeConfig.humanPsychMode && pv2 != null && pvGap <= 35) {
-                                pv2.second.firstOrNull() ?: ""
-                            } else ""
+
+                            // Build reliable opponent psychology candidates from MultiPV=3
+                            // Always give a fallback psych arrow immediately even without AI!
+                            val psychCandidates = LinkedHashSet<String>()
+                            pv2?.second?.getOrNull(1)?.takeIf { it.length >= 4 }?.let { psychCandidates.add(it) }
+                            pv3?.second?.getOrNull(1)?.takeIf { it.length >= 4 }?.let { psychCandidates.add(it) }
+                            pv2?.second?.getOrNull(0)?.takeIf { it.length >= 4 && it != best }?.let { psychCandidates.add(it) }
+                            pv3?.second?.getOrNull(0)?.takeIf { it.length >= 4 && it != best }?.let { psychCandidates.add(it) }
+                            if (threat.length >= 4) psychCandidates.add(threat)
+
+                            val psychFallback = psychCandidates.firstOrNull { it != best && it != threat }
+                                ?: pv2?.second?.getOrNull(0)?.takeIf { it.length >= 4 && it != best }
+                                ?: threat
+                            val psych = if (activeConfig.humanPsychMode) psychFallback else ""
 
                             val currWhiteCp = if (activeTurnIsWhite) rawEvalCp else -rawEvalCp
                             val prevWhiteCp = lastWhiteEvalCp
+                            val prevBestGap = lastBestGapCp
                             lastWhiteEvalCp = currWhiteCp
+                            lastBestGapCp = curGapCp
 
                             val movedW = activeMovedWasWhite
-                            val deltaCpForMover = if (prevWhiteCp != null && movedW != null) {
-                                if (movedW) currWhiteCp - prevWhiteCp else prevWhiteCp - currWhiteCp
+                            val hasCleanMove = activeIsCleanMove && prevWhiteCp != null && movedW != null
+                            val deltaCpForMover = if (hasCleanMove) {
+                                if (movedW!!) currWhiteCp - prevWhiteCp!! else prevWhiteCp!! - currWhiteCp
                             } else 0
                             val cpLoss = (-deltaCpForMover).coerceAtLeast(0)
                             val moverEval = if (movedW == null || movedW == activeTurnIsWhite) rawEvalCp else -rawEvalCp
+                            val prevMoverEval = if (hasCleanMove) {
+                                if (movedW!!) prevWhiteCp!! else -prevWhiteCp!!
+                            } else moverEval
 
+                            // IMPORTANT: use prevBestGap (mover's alternatives BEFORE the move),
+                            // NOT curGapCp (opponent's reply uniqueness)!
                             val quality = classifyMove(
                                 cpLoss = cpLoss,
-                                pvGap = pvGap,
-                                prevMoverEval = if (prevWhiteCp != null && movedW != null) {
-                                    if (movedW) prevWhiteCp else -prevWhiteCp
-                                } else moverEval,
+                                prevPvGap = prevBestGap,
+                                prevMoverEval = prevMoverEval,
                                 moverEval = moverEval,
-                                movedPiece = activeMovedPiece,
-                                capturedPiece = activeCapturedPiece,
                                 isSacrifice = activeIsSacrifice,
-                                hasMove = (prevWhiteCp != null && movedW != null)
+                                hasMove = hasCleanMove
                             )
 
                             val bestArrow = parseUci(best, ArrowKind.BEST_MOVE, activeFlipped)
@@ -174,7 +197,11 @@ class StockfishEngine(
                                 threatArrow = threatArrow,
                                 ourThreatArrow = ourThreatArrow,
                                 psychArrow = psychArrow,
-                                badgeSquare = null
+                                badgeSquare = null,
+                                requestId = activeRequestId,
+                                fen = activeFen,
+                                isCleanMove = hasCleanMove,
+                                psychCandidates = psychCandidates.toList()
                             )
                         }
                         if (res != null) onResult(res)
@@ -205,10 +232,6 @@ class StockfishEngine(
         }
     }
 
-    /**
-     * Watchdog called from the service loop: if Stockfish died or stalled longer than
-     * maxThinkMs + 4000ms, restart it cleanly and re-issue pending FEN.
-     */
     fun checkWatchdogAndRestartIfNeeded() {
         val stalled = synchronized(lock) {
             val procDead = process?.isAlive == false
@@ -226,18 +249,21 @@ class StockfishEngine(
     }
 
     fun analyze(
+        requestId: Long,
         fen: String,
         config: EngineConfig,
         flipped: Boolean,
         movedWasWhite: Boolean? = null,
         movedPiece: Char = '.',
         capturedPiece: Char = '.',
-        isSacrifice: Boolean = false
+        isSacrifice: Boolean = false,
+        isCleanMove: Boolean = false
     ) {
         if (process?.isAlive != true) {
             spawnProcess()
         }
         synchronized(lock) {
+            pendingRequestId = requestId
             pendingFen = fen
             pendingConfig = config
             pendingFlipped = flipped
@@ -245,6 +271,7 @@ class StockfishEngine(
             pendingMovedPiece = movedPiece
             pendingCapturedPiece = capturedPiece
             pendingIsSacrifice = isSacrifice
+            pendingIsCleanMove = isCleanMove
             activeSearch = false
             searchStartMs = 0L
         }
@@ -257,13 +284,13 @@ class StockfishEngine(
     fun resetEvalHistory() {
         synchronized(lock) {
             lastWhiteEvalCp = null
+            lastBestGapCp = 0
         }
     }
 
     /**
      * Unified Win%-Loss (Expected Points) classification for ALL move qualities (Chess.com style).
      * Maps centipawns to win probability: W(cp) = 100 / (1 + exp(-0.00368208 * cp))
-     * so losing 100cp in an equal game counts far more than losing 100cp at +12.0.
      */
     private fun winPercent(cp: Int): Double {
         val clamped = cp.coerceIn(-4000, 4000).toDouble()
@@ -272,11 +299,9 @@ class StockfishEngine(
 
     private fun classifyMove(
         cpLoss: Int,
-        pvGap: Int,
+        prevPvGap: Int,
         prevMoverEval: Int,
         moverEval: Int,
-        movedPiece: Char,
-        capturedPiece: Char,
         isSacrifice: Boolean,
         hasMove: Boolean
     ): MoveQuality {
@@ -285,8 +310,8 @@ class StockfishEngine(
         val prevWin = winPercent(prevMoverEval)
         val currWin = winPercent(moverEval)
         val winLoss = (prevWin - currWin).coerceAtLeast(0.0)
-        val secondWin = winPercent((moverEval - pvGap).coerceAtLeast(-4000))
-        val pvGapWin = (currWin - secondWin).coerceAtLeast(0.0)
+        val secondWin = winPercent((prevMoverEval - prevPvGap).coerceAtLeast(-4000))
+        val prevGapWin = (prevWin - secondWin).coerceAtLeast(0.0)
 
         // 1. BLUNDER: huge Win% drop (> 20%), or hanging big material into a losing spot
         val isBlunder = winLoss > 20.0 ||
@@ -301,7 +326,6 @@ class StockfishEngine(
         // 3. MISTAKE / INACCURACY / INTERESTING
         if (winLoss >= 10.0) return MoveQuality.MISTAKE
         if (winLoss >= 5.0) {
-            // Interesting (!?): sharp sacrifice or risky tactical try keeping game alive
             return if (isSacrifice && currWin >= 38.0 && winLoss <= 8.5) {
                 MoveQuality.INTERESTING
             } else {
@@ -309,18 +333,18 @@ class StockfishEngine(
             }
         }
 
-        // 4. BRILLIANT (!!): real sacrifice, sound, game not already trivially won, clear edge over alternatives
+        // 4. BRILLIANT (!!): real sacrifice, sound, non-trivial position, clear edge over 2nd best
         val isBrilliant = isSacrifice &&
             winLoss <= 2.2 &&
             moverEval >= -30 &&
             prevWin < 92.0 &&
-            (pvGap >= 120 || pvGapWin >= 6.0)
+            (prevPvGap >= 120 || prevGapWin >= 6.0)
         if (isBrilliant) return MoveQuality.BRILLIANT
 
-        // 5. GREAT (!): only good move in a sharp non-trivial position
+        // 5. GREAT (!): only good move in a sharp non-trivial position (checked against MOVER's gap)
         val isGreat = winLoss <= 2.5 &&
             prevWin < 92.0 &&
-            (pvGap >= 160 || pvGapWin >= 10.0)
+            (prevPvGap >= 160 || prevGapWin >= 10.0)
         if (isGreat) return MoveQuality.GREAT
 
         // 6. BEST (★) / GOOD (👍)
