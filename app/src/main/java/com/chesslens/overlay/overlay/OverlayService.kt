@@ -551,8 +551,14 @@ class OverlayService : Service() {
                 val detPlacement = tracker.placementOf(det.board)
                 val mySide = if (det.flipped) 'b' else 'w'
 
-                // moi thay doi phai on dinh 2 khung, tranh bat quan dang truot
-                val track = if (tracker.peekMode(det.board) == "SAME") {
+                // 1 nc hop le chot ngay (bot dap nhanh), nham thi update() tu sua
+                val strict1 = if (tracker.hasState()) tracker.tryMatch1Ply(det.board, det.conf) else null
+                val track = if (strict1 != null) {
+                    pendingStablePlacement = null
+                    pendingStableCount = 0
+                    lastSig = rec.boardSignature(bmp, det.boardRect)
+                    strict1
+                } else if (tracker.peekMode(det.board) == "SAME") {
                     pendingStablePlacement = null
                     pendingStableCount = 0
                     lastSig = rec.boardSignature(bmp, det.boardRect)

@@ -196,6 +196,35 @@ class GameTracker {
         return TrackResult(synced, changed = true, mode = "CNN")
     }
 
+    /**
+     * Tries ONLY a strict 1-ply legal match without mutating state unless matched.
+     */
+    fun tryMatch1Ply(detBoard: Array<CharArray>, detConf: Array<FloatArray>): TrackResult? {
+        val cur = current ?: return null
+        val curDiffs = diffSquares(cur.board, detBoard)
+        if (curDiffs.isEmpty()) return TrackResult(cur, changed = false, mode = "SAME")
+        if (curDiffs.size >= 8) return null
+
+        val moves1 = generateLegalMoves(cur)
+        var best1: MoveResult? = null
+        var best1Diffs = Int.MAX_VALUE
+        var best1Weight = Float.MAX_VALUE
+        for (m in moves1) {
+            val (cnt, w) = weightedDiff(m.state.board, detBoard, detConf)
+            if (cnt < best1Diffs || (cnt == best1Diffs && w < best1Weight)) {
+                best1Diffs = cnt
+                best1Weight = w
+                best1 = m
+            }
+        }
+        if (best1 != null && (best1Diffs == 0 || (best1Diffs == 1 && best1Weight < 0.65f))) {
+            prev = cur
+            current = best1.state
+            return TrackResult(best1.state, changed = true, mode = "1-PLY")
+        }
+        return null
+    }
+
     fun placementOf(b: Array<CharArray>): String {
         val sb = StringBuilder(72)
         for (r in 0..7) {
