@@ -45,13 +45,16 @@ class GameTracker {
     data class TrackResult(
         val state: State,
         val changed: Boolean,
-        val mode: String // "START" | "NEW_GAME" | "SAME" | "1-PLY" | "2-PLY" | "CNN"
+        val mode: String, // START | NEW_GAME | SAME | 1-PLY | 2-PLY | UNDO | CNN
+        val base: Array<CharArray>? = null // the truoc nc da sua
     )
 
     private var current: State? = null
+    private var prev: State? = null
 
     fun reset() {
         current = null
+        prev = null
     }
 
     fun hasState(): Boolean = current != null
@@ -86,6 +89,7 @@ class GameTracker {
             val st = startState()
             val changed = current == null || placementOf(current!!.board) != START_PLACEMENT || current!!.turn != 'w'
             current = st
+            if (changed) prev = null
             return TrackResult(st, changed, if (changed) "START" else "SAME")
         }
 
@@ -107,6 +111,7 @@ class GameTracker {
                     fullmove = 1
                 )
                 current = synced
+                prev = null
                 return TrackResult(synced, changed = true, mode = "NEW_GAME")
             }
 
@@ -124,8 +129,24 @@ class GameTracker {
                 }
             }
             if (best1 != null && (best1Diffs == 0 || (best1Diffs == 1 && best1Weight < 0.65f))) {
+                prev = cur
                 current = best1.state
                 return TrackResult(best1.state, changed = true, mode = "1-PLY")
+            }
+
+            // hoan tac hoac nc truoc nhan nham (quan dang truot)
+            val p = prev
+            if (p != null) {
+                if (placementOf(p.board) == detPlacement) {
+                    current = p
+                    prev = null
+                    return TrackResult(p, changed = true, mode = "UNDO")
+                }
+                val fix = generateLegalMoves(p).firstOrNull { placementOf(it.state.board) == detPlacement }
+                if (fix != null) {
+                    current = fix.state
+                    return TrackResult(fix.state, changed = true, mode = "1-PLY", base = p.board)
+                }
             }
 
             // 2) Try 2-ply legal sequence (both players moved between captures)
@@ -147,15 +168,25 @@ class GameTracker {
                 }
             }
             if (best2 != null && (best2Diffs == 0 || (best2Diffs == 1 && best2Weight < 0.65f))) {
+                prev = null
                 current = best2
                 return TrackResult(best2, changed = true, mode = "2-PLY")
             }
         }
 
         // 3) Mid-game start / takeback / desync: resync directly from CNN
+        var turn = mySide
+        if (cur != null) {
+            val came = diffSquares(cur.board, detBoard).map { (r, c) -> detBoard[r][c] }.filter { it != '.' }
+            if (came.isNotEmpty() && came.all { isWhite(it) }) turn = 'b'
+            if (came.isNotEmpty() && came.all { isBlack(it) }) turn = 'w'
+        }
+        if (isInCheck(detBoard, 'w')) turn = 'w'
+        else if (isInCheck(detBoard, 'b')) turn = 'b'
+        prev = null
         val synced = State(
             board = copyBoard(detBoard),
-            turn = mySide,
+            turn = turn,
             castling = inferCastling(detBoard),
             epRow = -1,
             epCol = -1,
@@ -163,34 +194,6 @@ class GameTracker {
         )
         current = synced
         return TrackResult(synced, changed = true, mode = "CNN")
-    }
-
-    /**
-     * Tries ONLY a strict 1-ply legal match without mutating state unless matched.
-     */
-    fun tryMatch1Ply(detBoard: Array<CharArray>, detConf: Array<FloatArray>): TrackResult? {
-        val cur = current ?: return null
-        val curDiffs = diffSquares(cur.board, detBoard)
-        if (curDiffs.isEmpty()) return TrackResult(cur, changed = false, mode = "SAME")
-        if (curDiffs.size >= 8) return null
-
-        val moves1 = generateLegalMoves(cur)
-        var best1: MoveResult? = null
-        var best1Diffs = Int.MAX_VALUE
-        var best1Weight = Float.MAX_VALUE
-        for (m in moves1) {
-            val (cnt, w) = weightedDiff(m.state.board, detBoard, detConf)
-            if (cnt < best1Diffs || (cnt == best1Diffs && w < best1Weight)) {
-                best1Diffs = cnt
-                best1Weight = w
-                best1 = m
-            }
-        }
-        if (best1 != null && (best1Diffs == 0 || (best1Diffs == 1 && best1Weight < 0.65f))) {
-            current = best1.state
-            return TrackResult(best1.state, changed = true, mode = "1-PLY")
-        }
-        return null
     }
 
     fun placementOf(b: Array<CharArray>): String {

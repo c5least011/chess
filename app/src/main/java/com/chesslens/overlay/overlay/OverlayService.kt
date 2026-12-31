@@ -551,43 +551,34 @@ class OverlayService : Service() {
                 val detPlacement = tracker.placementOf(det.board)
                 val mySide = if (det.flipped) 'b' else 'w'
 
-                // Fast path: strict 1-PLY legal move commits immediately with zero lag
-                val strict1 = if (tracker.hasState()) tracker.tryMatch1Ply(det.board, det.conf) else null
-                val track = if (strict1 != null) {
+                // moi thay doi phai on dinh 2 khung, tranh bat quan dang truot
+                val track = if (tracker.peekMode(det.board) == "SAME") {
                     pendingStablePlacement = null
                     pendingStableCount = 0
                     lastSig = rec.boardSignature(bmp, det.boardRect)
-                    strict1
+                    null
                 } else {
-                    val peek = tracker.peekMode(det.board)
-                    if (peek == "SAME") {
-                        pendingStablePlacement = null
-                        pendingStableCount = 0
-                        lastSig = rec.boardSignature(bmp, det.boardRect)
-                        null
+                    if (pendingStablePlacement == detPlacement) {
+                        pendingStableCount++
                     } else {
-                        // Require 2 consecutive identical frames before committing START / NEW_GAME / CNN / 2-PLY
-                        if (pendingStablePlacement == detPlacement) {
-                            pendingStableCount++
-                        } else {
-                            pendingStablePlacement = detPlacement
-                            pendingStableCount = 1
-                        }
-                        if (pendingStableCount < 2) {
-                            bmp.recycle()
-                            Thread.sleep(240)
-                            continue
-                        }
-                        pendingStablePlacement = null
-                        pendingStableCount = 0
-                        lastSig = rec.boardSignature(bmp, det.boardRect)
-                        tracker.update(det.board, det.conf, mySide)
+                        pendingStablePlacement = detPlacement
+                        pendingStableCount = 1
                     }
+                    if (pendingStableCount < 2) {
+                        bmp.recycle()
+                        Thread.sleep(240)
+                        continue
+                    }
+                    pendingStablePlacement = null
+                    pendingStableCount = 0
+                    lastSig = rec.boardSignature(bmp, det.boardRect)
+                    tracker.update(det.board, det.conf, mySide)
                 }
 
                 if (track != null) {
                     val curGrid = track.state.board
-                    val oldGrid = prevBoardGrid
+                    val oldGrid = track.base ?: prevBoardGrid
+                    if (track.base != null || track.mode == "UNDO" || track.mode == "CNN") mySquareBadge = null
                     val isNewGame = (track.mode == "START" || track.mode == "NEW_GAME")
                     if (isNewGame) {
                         resetGameState(clearTracker = false)

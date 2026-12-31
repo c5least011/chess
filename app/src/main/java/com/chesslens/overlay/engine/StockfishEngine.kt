@@ -131,22 +131,12 @@ class StockfishEngine(
                             val pv3 = pvMap[3]
                             val rawEvalCp = pv1?.first ?: 0
                             val curGapCp = if (pv2 != null) (rawEvalCp - pv2.first).coerceAtLeast(0) else 0
-                            val threat = pv1?.second?.getOrNull(1) ?: ""
-                            val ourThreat = pv1?.second?.getOrNull(2) ?: ""
-
-                            // Build reliable opponent psychology candidates from MultiPV=3
-                            // Always give a fallback psych arrow immediately even without AI!
-                            val psychCandidates = LinkedHashSet<String>()
-                            pv2?.second?.getOrNull(1)?.takeIf { it.length >= 4 }?.let { psychCandidates.add(it) }
-                            pv3?.second?.getOrNull(1)?.takeIf { it.length >= 4 }?.let { psychCandidates.add(it) }
-                            pv2?.second?.getOrNull(0)?.takeIf { it.length >= 4 && it != best }?.let { psychCandidates.add(it) }
-                            pv3?.second?.getOrNull(0)?.takeIf { it.length >= 4 && it != best }?.let { psychCandidates.add(it) }
-                            if (threat.length >= 4) psychCandidates.add(threat)
-
-                            val psychFallback = psychCandidates.firstOrNull { it != best && it != threat }
-                                ?: pv2?.second?.getOrNull(0)?.takeIf { it.length >= 4 && it != best }
-                                ?: threat
-                            val psych = if (activeConfig.humanPsychMode) psychFallback else ""
+                            val ourTurn = activeTurnIsWhite != activeFlipped
+                            val roles = arrowRoles(listOfNotNull(pv1?.second, pv2?.second, pv3?.second), best, ourTurn)
+                            val threat = roles.threat
+                            val ourThreat = roles.ourThreat
+                            val psychCandidates = roles.opp
+                            val psych = if (activeConfig.humanPsychMode) psychCandidates.firstOrNull() ?: "" else ""
 
                             val currWhiteCp = if (activeTurnIsWhite) rawEvalCp else -rawEvalCp
                             val prevWhiteCp = lastWhiteEvalCp
@@ -176,10 +166,10 @@ class StockfishEngine(
                                 hasMove = hasCleanMove
                             )
 
-                            val bestArrow = parseUci(best, ArrowKind.BEST_MOVE, activeFlipped)
+                            val bestArrow = parseUci(roles.best, ArrowKind.BEST_MOVE, activeFlipped)
                             val threatArrow = parseUci(threat, ArrowKind.THREAT, activeFlipped)
                             val ourThreatArrow = parseUci(ourThreat, ArrowKind.OUR_THREAT, activeFlipped)
-                            val psychArrow = if (psych.isNotBlank() && psych != best) {
+                            val psychArrow = if (psych.isNotBlank()) {
                                 parseUci(psych, ArrowKind.PSYCH_TRAP, activeFlipped)
                             } else null
 
