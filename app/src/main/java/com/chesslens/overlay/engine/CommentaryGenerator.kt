@@ -1,5 +1,6 @@
 package com.chesslens.overlay.engine
 
+import com.chesslens.overlay.chess.MoveFacts
 import com.chesslens.overlay.model.AnalysisResult
 import com.chesslens.overlay.model.MoveQuality
 import org.json.JSONArray
@@ -66,45 +67,9 @@ object CommentaryGenerator {
             return clip36("Phong cấp tạo ưu thế chất vượt trội ($ev, $delta).")
         }
 
-        val out = when (res.quality) {
-            MoveQuality.BOOK -> "Nước $pName $dest đi theo lý thuyết khai cuộc ($ev)."
-            MoveQuality.BRILLIANT -> {
-                if (capName != null) "Thí quân bằng $pName ăn $capName ($ev, $delta), phá vỡ cấu trúc phòng thủ."
-                else "Thí quân sắc bén với $pName $dest ($ev, $delta), tạo ưu thế chiến thuật rõ rệt."
-            }
-            MoveQuality.GREAT -> {
-                if (capName != null) "Nước duy nhất chuẩn xác: $pName ăn $capName giữ vững lợi thế ($ev, $delta)."
-                else "Nước $pName $dest là phương án duy nhất giữ chặt ưu thế ($ev, $delta)."
-            }
-            MoveQuality.BLUNDER -> {
-                if (capName != null) "Sai lầm nghiêm trọng ($ev, $delta): ăn $capName nhưng mất cân bằng thế trận."
-                else "Sai lầm nghiêm trọng với $pName $dest ($ev, mất lợi thế $delta)."
-            }
-            MoveQuality.MISS -> {
-                "Bỏ lỡ cơ hội thắng rõ với $pName $dest ($ev, hụt $delta)."
-            }
-            MoveQuality.MISTAKE -> {
-                if (capName != null) "Ăn $capName bằng $pName làm giảm ưu thế đáng kể ($ev, $delta)."
-                else "Nước $pName $dest thiếu chính xác, tụt điểm rõ rệt ($ev, $delta)."
-            }
-            MoveQuality.INACCURACY -> {
-                if (ctx.isCenterMove) "Đẩy $pName ra $dest hơi vội, giảm nhẹ độ chặt thế trận ($ev, $delta)."
-                else "Nước $pName $dest chưa thật tối ưu, mất nhẹ ưu thế ($ev, $delta)."
-            }
-            MoveQuality.INTERESTING -> {
-                "Nước $pName $dest mạo hiểm có tính toán ($ev, $delta), tạo biến phức tạp."
-            }
-            MoveQuality.BEST, MoveQuality.GOOD -> {
-                when {
-                    capName != null -> "Ăn $capName gọn gàng bằng $pName ($ev, $delta), duy trì cấu trúc tốt."
-                    ctx.isCenterMove -> "Đẩy $pName chiếm ô trung tâm $dest ($ev, $delta), mở không gian phát triển."
-                    ctx.movedPiece.lowercaseChar() in listOf('n', 'b') -> "Phát triển $pName lên $dest ($ev, $delta), tăng áp lực khu trung tâm."
-                    mv.isNotBlank() -> "Nước $pName $dest vững chắc ($ev, $delta), giữ thế cân bằng ổn định."
-                    else -> "Thế trận hiện tại ở mức $ev."
-                }
-            }
-        }
-        return clip36(out)
+        val facts = MoveFacts.describe(res.fen, mv, ctx.movedPiece, ctx.capturedPiece)
+            .ifBlank { "Nước $pName $dest" }
+        return clip36("$facts. ${res.quality.label} ($ev, $delta).")
     }
 
     fun buildWithOptionalAi(res: AnalysisResult, ctx: MoveContext, apiKey: String): String {
@@ -132,6 +97,7 @@ object CommentaryGenerator {
                 append("Phân tích đúng 1-2 câu tiếng Việt (<= 36 từ) về nước VỪA ĐI dựa CHÍNH XÁC trên số liệu Stockfish sau.\n")
                 append("CẤM gợi ý nước tiếp theo, CẤM viết 'Nên đi', 'Đề phòng', 'Đòn tiếp', CẤM bịa quân cờ không có trong dữ liệu, CẤM ghi chữ Ta hay Địch.\n")
                 append("- Nước vừa đi: $pName ${ctx.lastMoveUci} ($capInfo${if (special.isNotEmpty()) ", ${special.trimEnd(',', ' ')}" else ""})\n")
+                append("- Sự thật trên bàn (chỉ dùng cái này): ${MoveFacts.describe(res.fen, ctx.lastMoveUci, ctx.movedPiece, ctx.capturedPiece)}\n")
                 append("- Xếp loại: ${res.quality.label} | Eval: $evStr | Biến động: $deltaStr\n")
                 if (res.mateIn != null) {
                     if (res.mateIn < 0) append("- Mở ra chiếu hết sau ${-res.mateIn} nước\n")

@@ -1,6 +1,7 @@
 package com.chesslens.overlay.engine
 
 import android.content.Context
+import com.chesslens.overlay.chess.ThreatFinder
 import com.chesslens.overlay.model.AnalysisResult
 import com.chesslens.overlay.model.ArrowKind
 import com.chesslens.overlay.model.MoveArrow
@@ -83,6 +84,8 @@ class StockfishEngine(
                         val fenToRun: String?
                         val cfg: EngineConfig
                         synchronized(lock) {
+                            // readyok thua: k duoc dap len search dang chay
+                            if (activeSearch || pendingFen == null) return@forEachLine
                             fenToRun = pendingFen
                             cfg = pendingConfig
                             pendingFen = null
@@ -100,11 +103,11 @@ class StockfishEngine(
                             activeTurnIsWhite = fenToRun?.split(" ")?.getOrNull(1) != "b"
                             pvMap.clear()
                             activeMate = null
-                        }
                         if (fenToRun != null) {
                             send("setoption name Skill Level value ${cfg.strengthLevel.coerceIn(0, 20)}")
                             send("position fen $fenToRun")
                             send("go movetime ${cfg.maxThinkMs.coerceIn(200, 10000)}")
+                        }
                         }
                     } else if (line.startsWith("info ") && line.contains(" pv ")) {
                         synchronized(lock) {
@@ -133,8 +136,12 @@ class StockfishEngine(
                             val curGapCp = if (pv2 != null) (rawEvalCp - pv2.first).coerceAtLeast(0) else 0
                             val ourTurn = activeTurnIsWhite != activeFlipped
                             val roles = arrowRoles(listOfNotNull(pv1?.second, pv2?.second, pv3?.second), best, ourTurn)
-                            val threat = roles.threat
-                            val ourThreat = roles.ourThreat
+                            val mine = if (activeFlipped) 'b' else 'w'
+                            val theirs = if (activeFlipped) 'w' else 'b'
+                            val threats = ThreatFinder.find(activeFen, theirs)
+                            val ourThreats = ThreatFinder.find(activeFen, mine)
+                            val threat = threats.firstOrNull()?.uci ?: ""
+                            val ourThreat = ourThreats.firstOrNull()?.uci ?: ""
                             val psychCandidates = roles.opp
                             val psych = if (activeConfig.humanPsychMode) psychCandidates.firstOrNull() ?: "" else ""
 
@@ -167,8 +174,8 @@ class StockfishEngine(
                             )
 
                             val bestArrow = parseUci(roles.best, ArrowKind.BEST_MOVE, activeFlipped)
-                            val threatArrow = parseUci(threat, ArrowKind.THREAT, activeFlipped)
-                            val ourThreatArrow = parseUci(ourThreat, ArrowKind.OUR_THREAT, activeFlipped)
+                            val threatArrows = threats.mapNotNull { parseUci(it.uci, ArrowKind.THREAT, activeFlipped) }
+                            val ourThreatArrows = ourThreats.mapNotNull { parseUci(it.uci, ArrowKind.OUR_THREAT, activeFlipped) }
                             val psychArrow = if (psych.isNotBlank()) {
                                 parseUci(psych, ArrowKind.PSYCH_TRAP, activeFlipped)
                             } else null
@@ -184,8 +191,8 @@ class StockfishEngine(
                                 mateIn = activeMate,
                                 quality = quality,
                                 bestArrow = bestArrow,
-                                threatArrow = threatArrow,
-                                ourThreatArrow = ourThreatArrow,
+                                threatArrows = threatArrows,
+                                ourThreatArrows = ourThreatArrows,
                                 psychArrow = psychArrow,
                                 badgeSquare = null,
                                 requestId = activeRequestId,
@@ -195,6 +202,7 @@ class StockfishEngine(
                             )
                         }
                         if (res != null) onResult(res)
+                        if (synchronized(lock) { pendingFen != null }) send("isready")
                     }
                 }
             }
@@ -262,10 +270,11 @@ class StockfishEngine(
             pendingCapturedPiece = capturedPiece
             pendingIsSacrifice = isSacrifice
             pendingIsCleanMove = isCleanMove
-            activeSearch = false
-            searchStartMs = 0L
         }
-        if (!send("stop") || !send("isready")) {
+        // dang search thi chi stop, bestmove se tu kich search ke tiep
+        val busy = synchronized(lock) { activeSearch }
+        if (!send(if (busy) "stop" else "isready")) {
+            synchronized(lock) { activeSearch = false }
             spawnProcess()
             send("isready")
         }

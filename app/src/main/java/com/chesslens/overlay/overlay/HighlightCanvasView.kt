@@ -22,8 +22,8 @@ class HighlightCanvasView(context: Context) : View(context) {
 
     private var boardBounds: RectF? = null
     private var bestArrow: MoveArrow? = null
-    private var threatArrow: MoveArrow? = null
-    private var ourThreatArrow: MoveArrow? = null
+    private var threatArrows: List<MoveArrow> = emptyList()
+    private var ourThreatArrows: List<MoveArrow> = emptyList()
     private var psychArrow: MoveArrow? = null
 
     private var myBadge: SquareBadge? = null
@@ -79,8 +79,8 @@ class HighlightCanvasView(context: Context) : View(context) {
         bounds: RectF?,
         best: MoveArrow?,
         psych: MoveArrow?,
-        threat: MoveArrow?,
-        ourThreat: MoveArrow? = null,
+        threats: List<MoveArrow>,
+        ourThreats: List<MoveArrow> = emptyList(),
         mySquareBadge: SquareBadge?,
         oppSquareBadge: SquareBadge?,
         showBadge: Boolean,
@@ -92,8 +92,8 @@ class HighlightCanvasView(context: Context) : View(context) {
         boardBounds = bounds
         bestArrow = best
         psychArrow = psych
-        threatArrow = threat
-        ourThreatArrow = ourThreat
+        threatArrows = threats
+        ourThreatArrows = ourThreats
         myBadge = mySquareBadge
         oppBadge = oppSquareBadge
         flagShowBadge = showBadge
@@ -119,8 +119,8 @@ class HighlightCanvasView(context: Context) : View(context) {
 
     fun clearHighlights() {
         bestArrow = null
-        threatArrow = null
-        ourThreatArrow = null
+        threatArrows = emptyList()
+        ourThreatArrows = emptyList()
         psychArrow = null
         myBadge = null
         oppBadge = null
@@ -171,11 +171,11 @@ class HighlightCanvasView(context: Context) : View(context) {
             }
         }
         if (flagShowThreat) {
-            threatArrow?.let {
+            threatArrows.forEach {
                 val c = Color.rgb(255, 45, 85)
                 tintSquare(canvas, squareRect(rect, cellW, cellH, it.toFile, it.toRank), c, 70, 190)
             }
-            ourThreatArrow?.let {
+            ourThreatArrows.forEach {
                 val c = Color.rgb(0, 212, 255)
                 tintSquare(canvas, squareRect(rect, cellW, cellH, it.toFile, it.toRank), c, 55, 175)
             }
@@ -199,8 +199,8 @@ class HighlightCanvasView(context: Context) : View(context) {
             psychArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, psychPaint) }
         }
         if (flagShowThreat) {
-            threatArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, threatPaint) }
-            ourThreatArrow?.let { drawArrow(canvas, rect, cellW, cellH, it, ourThreatPaint) }
+            threatArrows.forEach { drawArrow(canvas, rect, cellW, cellH, it, threatPaint) }
+            ourThreatArrows.forEach { drawArrow(canvas, rect, cellW, cellH, it, ourThreatPaint) }
         }
 
         // 4. Icon badges on square corners

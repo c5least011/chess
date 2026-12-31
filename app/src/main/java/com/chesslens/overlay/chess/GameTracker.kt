@@ -40,7 +40,7 @@ class GameTracker {
         }
     }
 
-    private data class MoveResult(val state: State, val fromR: Int, val fromC: Int, val toR: Int, val toC: Int)
+    internal data class MoveResult(val state: State, val fromR: Int, val fromC: Int, val toR: Int, val toC: Int)
 
     data class TrackResult(
         val state: State,
@@ -338,7 +338,7 @@ class GameTracker {
         return false
     }
 
-    private fun isInCheck(b: Array<CharArray>, side: Char): Boolean {
+    internal fun isInCheck(b: Array<CharArray>, side: Char): Boolean {
         val kCh = if (side == 'w') 'K' else 'k'
         for (r in 0..7) for (c in 0..7) {
             if (b[r][c] == kCh) return isSquareAttacked(b, r, c, byWhite = (side == 'b'))
@@ -362,7 +362,7 @@ class GameTracker {
         return if (sb.isEmpty()) "-" else sb.toString()
     }
 
-    private fun generateLegalMoves(st: State): List<MoveResult> {
+    internal fun generateLegalMoves(st: State): List<MoveResult> {
         val out = ArrayList<MoveResult>(40)
         val b = st.board
         val turn = st.turn

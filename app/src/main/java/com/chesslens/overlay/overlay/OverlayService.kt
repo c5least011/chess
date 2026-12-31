@@ -665,10 +665,12 @@ class OverlayService : Service() {
     private fun renderAnalysis(res: AnalysisResult) {
         val rect = lastRect ?: return
         // Discard stale results from superseded searches
-        if (res.requestId != latestAnalyzeReqId.get()) return
         val snap = moveSnapshots[res.requestId] ?: return
+        // ban cu (bot dap nhanh): chi giu binh luan nc cua minh, k ve mui ten
+        val stale = res.requestId != latestAnalyzeReqId.get()
+        if (stale && !(snap.isCleanMove && snap.movedWasMine)) return
 
-        lastAnalysis = res
+        if (!stale) lastAnalysis = res
         val effectiveQuality = if (snap.isBookMove) MoveQuality.BOOK else res.quality
         val effectiveRes = res.copy(quality = effectiveQuality)
 
@@ -693,6 +695,11 @@ class OverlayService : Service() {
                     }
                 }
             }
+        }
+
+        if (stale) {
+            refreshOverlayFlags()
+            return
         }
 
         // Remember Stockfish's best move when it is OUR turn so next move's commentary can compare against it
@@ -736,8 +743,8 @@ class OverlayService : Service() {
             bounds = rect,
             best = res.bestArrow,
             psych = if (config.humanPsychMode) res.psychArrow else null,
-            threat = res.threatArrow,
-            ourThreat = res.ourThreatArrow,
+            threats = res.threatArrows,
+            ourThreats = res.ourThreatArrows,
             mySquareBadge = mySquareBadge,
             oppSquareBadge = oppSquareBadge,
             showBadge = toggleAnalyzeBadge && (mySquareBadge != null || oppSquareBadge != null),
@@ -761,8 +768,8 @@ class OverlayService : Service() {
             bounds = rect,
             best = res.bestArrow,
             psych = if (config.humanPsychMode) res.psychArrow else null,
-            threat = res.threatArrow,
-            ourThreat = res.ourThreatArrow,
+            threats = res.threatArrows,
+            ourThreats = res.ourThreatArrows,
             mySquareBadge = mySquareBadge,
             oppSquareBadge = oppSquareBadge,
             showBadge = toggleAnalyzeBadge && (mySquareBadge != null || oppSquareBadge != null),
