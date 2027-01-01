@@ -493,11 +493,76 @@ class OverlayService : Service() {
             }
         ))
 
+        val sheetView = ImageView(this).apply {
+            adjustViewBounds = true
+            visibility = android.view.View.GONE
+        }
+        root.addView(makeActionRow(
+            chipBtn("Quét mẫu quân", Color.rgb(52, 58, 72)) { _ ->
+                scanRequested = true
+                lastSig = 0L
+            },
+            chipBtn("Xem mẫu quân", Color.rgb(52, 58, 72)) { _ ->
+                val sheet = pieceSheet()
+                if (sheet == null) coachChatText.text = "Chưa có mẫu quân."
+                sheetView.setImageBitmap(sheet)
+                sheetView.visibility = if (sheet != null && sheetView.visibility != android.view.View.VISIBLE)
+                    android.view.View.VISIBLE else android.view.View.GONE
+            }
+        ))
+        root.addView(sheetView)
+
         return root
+    }
+
+    private val pieceMemory = com.chesslens.overlay.vision.PieceMemory()
+    @Volatile private var scanRequested = false
+    @Volatile private var lastSquares: List<Bitmap> = emptyList()
+
+    /** 64 o theo thu tu logic (da tinh lat ban). */
+    private fun cutSquares(bmp: Bitmap, rect: android.graphics.RectF, flipped: Boolean): List<Bitmap> {
+        val w = rect.width() / 8f
+        val h = rect.height() / 8f
+        return List(64) { i ->
+            val k = if (flipped) 63 - i else i
+            val x = (rect.left + (k % 8) * w).toInt().coerceIn(0, bmp.width - 2)
+            val y = (rect.top + (k / 8) * h).toInt().coerceIn(0, bmp.height - 2)
+            val cut = Bitmap.createBitmap(bmp, x, y, w.toInt().coerceIn(1, bmp.width - x), h.toInt().coerceIn(1, bmp.height - y))
+            Bitmap.createScaledBitmap(cut, 96, 96, true)
+        }
+    }
+
+    private fun featureOf(b: Bitmap): FloatArray {
+        val px = IntArray(96 * 96)
+        b.getPixels(px, 0, 96, 0, 0, 96, 96)
+        return pieceMemory.feature(px, 96)
+    }
+
+    private fun learnPieces(squares: List<Bitmap>, board: Array<CharArray>) {
+        pieceMemory.clear()
+        val shown = LinkedHashMap<Char, Bitmap>()
+        for (i in 0 until 64) {
+            val p = board[i / 8][i % 8]
+            if (p == '.') continue
+            pieceMemory.learn(p, featureOf(squares[i]))
+            shown.getOrPut(p) { squares[i] }
+        }
+        lastSquares = shown.values.toList()
+    }
+
+    private fun pieceSheet(): Bitmap? {
+        val list = lastSquares
+        if (list.isEmpty()) return null
+        val sheet = Bitmap.createBitmap(96 * 6, 96 * ((list.size + 5) / 6), Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(sheet)
+        list.forEachIndexed { i, b -> canvas.drawBitmap(b, (i % 6) * 96f, (i / 6) * 96f, null) }
+        return sheet
     }
 
     private fun resetGameState(clearTracker: Boolean) {
         if (clearTracker) tracker.reset()
+        pieceMemory.clear()
+        lastSquares = emptyList()
         OpeningBook.reset()
         engine?.resetEvalHistory()
         latestAnalyzeReqId.incrementAndGet()
@@ -546,6 +611,15 @@ class OverlayService : Service() {
 
             val det = rec.detect(bmp, forceFlipped)
             if (det != null) {
+                val squares = cutSquares(bmp, det.boardRect, det.flipped)
+                if (scanRequested) {
+                    scanRequested = false
+                    learnPieces(squares, det.board)
+                    mainHandler.post { coachChatText.text = "Đã quét mẫu ${lastSquares.size} loại quân." }
+                } else if (pieceMemory.ready) {
+                    // mau da luu thang model khi khop ro
+                    for (i in 0 until 64) pieceMemory.match(featureOf(squares[i]))?.let { det.board[i / 8][i % 8] = it }
+                }
                 lastRect = det.boardRect
                 lastFlipped = det.flipped
                 val detPlacement = tracker.placementOf(det.board)
@@ -582,6 +656,13 @@ class OverlayService : Service() {
                 }
 
                 if (track != null) {
+                    if (track.mode == "NEW_GAME") pieceMemory.clear()
+                    // tu quet 1 lan moi van, chi khi the co khop model va luat
+                    if (!pieceMemory.ready && track.mode in listOf("START", "NEW_GAME", "1-PLY") &&
+                        tracker.placementOf(det.board) == tracker.placementOf(track.state.board)
+                    ) learnPieces(squares, det.board)
+                    val note = com.chesslens.overlay.chess.ThreatFinder.status(track.state.toFen(), mySide)
+                    if (note != null) mainHandler.post { coachChatText.text = note }
                     val curGrid = track.state.board
                     val oldGrid = track.base ?: prevBoardGrid
                     if (track.base != null || track.mode == "UNDO" || track.mode == "CNN") mySquareBadge = null
@@ -700,6 +781,13 @@ class OverlayService : Service() {
         if (stale) {
             refreshOverlayFlags()
             return
+        }
+
+        // combo du doan: chi khi toi luot minh va search chay tron
+        if (snap.fen.split(" ").getOrNull(1) == (if (snap.flipped) "b" else "w") && res.pvLine.size >= 2) {
+            val combo = res.pvLine.joinToString(" → ") { it.take(2) + "-" + it.substring(2, 4) }
+            val check = com.chesslens.overlay.chess.ThreatFinder.status(snap.fen, if (snap.flipped) 'b' else 'w')
+            coachChatText.text = listOfNotNull(check, myLastComment.ifBlank { null }, "Combo: $combo").joinToString("\n")
         }
 
         // Remember Stockfish's best move when it is OUR turn so next move's commentary can compare against it

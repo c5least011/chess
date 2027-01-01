@@ -59,6 +59,26 @@ object ThreatFinder {
         return found.sortedByDescending { it.score }.distinctBy { it.uci.substring(2, 4) }.take(max)
     }
 
+    /** Chieu het / hoa / cach do chieu cho phe sap di. null = binh thuong. */
+    fun status(fen: String, mine: Char): String? {
+        val f = fen.split(" ")
+        if (f.size < 2) return null
+        val board = f[0].split("/").map { row ->
+            row.flatMap { if (it.isDigit()) List(it - '0') { '.' } else listOf(it) }.toCharArray()
+        }.toTypedArray()
+        val turn = f[1][0]
+        val ep = f.getOrNull(3)?.takeIf { it.length == 2 }
+        val moves = rules.generateLegalMoves(State(board, turn, f.getOrNull(2) ?: "-",
+            ep?.let { '8' - it[1] } ?: -1, ep?.let { it[0] - 'a' } ?: -1))
+        val check = rules.isInCheck(board, turn)
+        return when {
+            moves.isEmpty() && check -> if (turn == mine) "CHIẾU HẾT: bạn thua." else "CHIẾU HẾT: bạn thắng!"
+            moves.isEmpty() -> "HÒA: hết nước đi."
+            check && turn == mine -> "Bị chiếu! Đỡ được: " + moves.map { uci(it).chunked(2).joinToString("-") }.distinct().joinToString(", ")
+            else -> null
+        }
+    }
+
     private fun isKing(c: Char) = c == 'k' || c == 'K'
 
     private fun value(c: Char) = when (c.lowercaseChar()) {

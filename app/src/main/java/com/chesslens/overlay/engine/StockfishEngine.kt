@@ -182,6 +182,8 @@ class StockfishEngine(
 
                             AnalysisResult(
                                 bestMoveUci = best,
+                                pvLine = listOfNotNull(pv1?.second, pv2?.second, pv3?.second)
+                                    .firstOrNull { it.firstOrNull() == best }?.take(3).orEmpty(),
                                 threatUci = threat,
                                 ourThreatUci = ourThreat,
                                 psychMoveUci = psych,

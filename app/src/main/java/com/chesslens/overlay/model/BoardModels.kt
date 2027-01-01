@@ -52,6 +52,7 @@ data class AnalysisResult(
     val badgeSquare: Pair<Int, Int>? = null,
     val requestId: Long = 0L,
     val fen: String = "",
+    val pvLine: List<String> = emptyList(),
     val isCleanMove: Boolean = false,
     val psychCandidates: List<String> = emptyList()
 )
