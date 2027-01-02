@@ -45,7 +45,7 @@ class MainActivity : Activity() {
         val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
         fun toggle(label: String, key: String) = root.addView(Switch(this).apply {
             text = label
-            isChecked = prefs.getBoolean(key, true)
+            isChecked = prefs.getBoolean(key, key != "api")
             setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(key, on).apply() }
         })
         fun slider(label: String, key: String, def: Int, min: Int, top: Int) {
@@ -78,7 +78,7 @@ class MainActivity : Activity() {
             })
         })
         slider("Depth API", "depth", 13, 6, 15)
-        slider("Thời gian local (ms)", "ms", 650, 200, 3000)
+        slider("Thời gian local (ms)", "ms", 3000, 200, 10000)
         setContentView(android.widget.ScrollView(this).apply { addView(root) })
     }
 }

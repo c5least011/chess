@@ -73,7 +73,7 @@ object CommentaryGenerator {
         val local = buildSmartLocal(res, ctx)
         if (apiKey.isBlank()) return local
         return try {
-            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$apiKey")
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=$apiKey")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 3500
@@ -113,7 +113,7 @@ object CommentaryGenerator {
                 ))
                 put("generationConfig", JSONObject().apply {
                     put("temperature", 0.2)
-                    put("maxOutputTokens", 96)
+                    put("maxOutputTokens", 1024)
                 })
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
@@ -151,7 +151,7 @@ object CommentaryGenerator {
         val cleanCands = candidates.filter { it.length >= 4 }.distinct()
         if (cleanCands.isEmpty()) return null
         return try {
-            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-lite:generateContent?key=$apiKey")
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$apiKey")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 3000
@@ -168,7 +168,7 @@ object CommentaryGenerator {
                     ))
                 ))
                 put("generationConfig", JSONObject().apply {
-                    put("maxOutputTokens", 36)
+                    put("maxOutputTokens", 1024)
                     put("temperature", 0.2)
                 })
             }

@@ -26,7 +26,7 @@ object RemoteApi {
         val mate = raw("mate")?.toIntOrNull()
         val cp = raw("evaluation")?.toDoubleOrNull()
         val eval = if (mate != null) "#$mate" else cp?.let { String.format(Locale.US, "%+.1f", it) } ?: ""
-        val line = raw("continuation")?.split(" ")?.filter { it.length >= 4 }?.take(3).orEmpty()
+        val line = raw("continuation")?.split(" ")?.filter { it.length >= 4 }?.take(5).orEmpty()
         return Hint("API", move, eval, line)
     }
 }

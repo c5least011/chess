@@ -56,7 +56,7 @@ class OverlayService : Service() {
         render()
     }
 
-    private fun on(key: String) = prefs.getBoolean(key, key != "border" && key != "watch" && key != "aicmt")
+    private fun on(key: String) = prefs.getBoolean(key, key != "api" && key != "border" && key != "watch" && key != "aicmt")
 
     /** Moi thu luon duoc tinh, toggle chi quyet dinh hien hay an. */
     private fun render() = handler.post {
@@ -78,7 +78,8 @@ class OverlayService : Service() {
             if (on("analyze")) quality else "",
             if (on("comment")) myNote else "",
             if (on("psych") && h != null) psychText else "",
-            if (on("combo") && combo.isNotEmpty()) "Combo: " + combo.joinToString(" → ") { it.take(2) + "-" + it.substring(2, 4) } else ""
+            if (on("combo") && combo.isNotEmpty()) "Combo: " + combo.joinToString(" → ") { it.take(2) + "-" + it.substring(2, 4) } else "",
+            if (on("combo")) Attack.describe(curFen, combo) else ""
         ))
     }
 
@@ -495,7 +496,7 @@ class OverlayService : Service() {
             val id = ++reqId
             if (moved != null) contexts[id] = moved
             engine.analyze(
-                id, fen, EngineConfig(prefs.getInt("elo", 20), prefs.getInt("ms", 650), true), side == 'b',
+                id, fen, EngineConfig(prefs.getInt("elo", 20), prefs.getInt("ms", 3000), true), side == 'b',
                 movedWasWhite = if (moved != null) side == 'w' else null,
                 movedPiece = moved?.movedPiece ?: '.', capturedPiece = moved?.capturedPiece ?: '.',
                 isCleanMove = moved != null

@@ -121,16 +121,18 @@ class StockfishEngine(
                             if (!activeSearch) return@synchronized null
                             activeSearch = false
                             searchStartMs = 0L
-                            val best = line.split(" ").getOrNull(1) ?: ""
+                            var best = line.split(" ").getOrNull(1) ?: ""
                             if (best.length < 4 || best == "(none)") return@synchronized null
 
+                            // uu tien tan cong trong nhom nuoc gan manh nhat
+                            best = Attack.pick(activeFen, pvMap.values, best)
                             val pv1 = pvMap[1]
                             val pv2 = pvMap[2]
                             val pv3 = pvMap[3]
                             val rawEvalCp = pv1?.first ?: 0
                             val curGapCp = if (pv2 != null) (rawEvalCp - pv2.first).coerceAtLeast(0) else 0
                             val ourTurn = activeTurnIsWhite != activeFlipped
-                            val roles = arrowRoles(listOfNotNull(pv1?.second, pv2?.second, pv3?.second), best, ourTurn)
+                            val roles = arrowRoles(pvMap.values.map { it.second }, best, ourTurn)
                             val mine = if (activeFlipped) 'b' else 'w'
                             val theirs = if (activeFlipped) 'w' else 'b'
                             val threats = ThreatFinder.find(activeFen, theirs)
@@ -177,8 +179,8 @@ class StockfishEngine(
 
                             AnalysisResult(
                                 bestMoveUci = best,
-                                pvLine = listOfNotNull(pv1?.second, pv2?.second, pv3?.second)
-                                    .firstOrNull { it.firstOrNull() == best }?.take(3).orEmpty(),
+                                pvLine = pvMap.values.map { it.second }
+                                    .firstOrNull { it.firstOrNull() == best }?.take(5).orEmpty(),
                                 threatUci = threat,
                                 ourThreatUci = ourThreat,
                                 psychMoveUci = psych,
@@ -208,9 +210,9 @@ class StockfishEngine(
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
         send("uci")
         send("setoption name Threads value $threads")
-        send("setoption name Hash value 128")
+        send("setoption name Hash value 256")
         send("setoption name Move Overhead value 30")
-        send("setoption name MultiPV value 3")
+        send("setoption name MultiPV value 5")
         send("isready")
     }
 
