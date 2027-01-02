@@ -5,67 +5,92 @@ import android.graphics.*
 import android.view.View
 import kotlin.math.*
 
-data class Layers(
-    val best: String = "", val threats: List<String> = emptyList(), val ours: List<String> = emptyList(),
-    val psych: String = "", val combo: List<String> = emptyList(), val border: Boolean = false
-)
-
 class ArrowOverlayView(context: Context) : View(context) {
     @Volatile var boardRect = RectF()
     @Volatile var flipped = false
-    @Volatile private var layers = Layers()
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND; textAlign = Paint.Align.CENTER }
+    @Volatile private var move: String? = null
 
-    fun show(l: Layers) { layers = l; postInvalidate() }
-    fun updateBoardRect(rect: RectF) { boardRect = RectF(rect); postInvalidate() }
+    @Volatile private var red = emptyList<String>()
+    fun setThreats(list: List<String>) { red = list; postInvalidate() }
+
+    private val pThreat = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(220, 244, 67, 54); strokeWidth = 9f; strokeCap = Paint.Cap.ROUND
+    }
+
+    private val pFrom = Paint().apply { color = Color.argb(110, 255, 235, 59) }
+    private val pTo = Paint().apply { color = Color.argb(115, 0, 230, 118) }
+    private val pLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(230, 0, 230, 118)
+        strokeWidth = 18f
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val pHead = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(230, 0, 230, 118)
+        style = Paint.Style.FILL
+    }
+
+    fun setMove(uci: String?) {
+        move = uci
+        postInvalidate()
+    }
+
+    fun updateBoardRect(rect: RectF) {
+        boardRect = RectF(rect)
+        postInvalidate()
+    }
+
+    private fun sqToCell(sq: String): Pair<Int, Int> {
+        val f = sq[0] - 'a'
+        val r = sq[1] - '1'
+        return (if (flipped) 7 - f else f) to (if (flipped) r else 7 - r)
+    }
 
     override fun onDraw(canvas: Canvas) {
-        val r = boardRect
-        if (r.isEmpty) return
-        val off = IntArray(2)
-        getLocationOnScreen(off)
-        canvas.translate(-off[0].toFloat(), -off[1].toFloat())
-        val l = layers
-        val cell = r.width() / 8f
-        if (l.border) {
-            p.style = Paint.Style.STROKE; p.strokeWidth = 5f; p.color = Color.argb(200, 0, 190, 160)
-            canvas.drawRect(r, p)
+        if (!boardRect.isEmpty) for (t in red) {
+            val (a, b) = sqToCell(t.substring(0, 2))
+            val (c, d) = sqToCell(t.substring(2, 4))
+            val w = boardRect.width() / 8f
+            val x = boardRect.left + (c + 0.5f) * w
+            val y = boardRect.top + (d + 0.5f) * w
+            canvas.drawLine(boardRect.left + (a + 0.5f) * w, boardRect.top + (b + 0.5f) * w, x, y, pThreat)
+            canvas.drawCircle(x, y, w * 0.13f, pThreat)
         }
-        p.style = Paint.Style.FILL
-        fun arrow(uci: String, color: Int, width: Float, label: String = "") {
-            if (uci.length < 4) return
-            fun center(i: Int): Pair<Float, Float> {
-                val f = uci[i] - 'a'
-                val k = uci[i + 1] - '1'
-                val c = if (flipped) 7 - f else f
-                val row = if (flipped) k else 7 - k
-                return r.left + (c + 0.5f) * cell to r.top + (row + 0.5f) * cell
-            }
-            val (x1, y1) = center(0)
-            val (x2, y2) = center(2)
-            val a = atan2(y2 - y1, x2 - x1)
-            val h = cell * 0.32f
-            p.color = color; p.strokeWidth = width
-            canvas.drawLine(x1, y1, x2 - h * 0.7f * cos(a), y2 - h * 0.7f * sin(a), p)
-            canvas.drawPath(Path().apply {
-                moveTo(x2, y2)
-                lineTo(x2 - h * cos(a - 0.5f), y2 - h * sin(a - 0.5f))
-                lineTo(x2 - h * cos(a + 0.5f), y2 - h * sin(a + 0.5f))
-                close()
-            }, p)
-            if (label.isNotEmpty()) {
-                val mx = (x1 + x2) / 2
-                val my = (y1 + y2) / 2
-                canvas.drawCircle(mx, my, cell * 0.17f, p)
-                p.color = Color.BLACK; p.textSize = cell * 0.24f
-                canvas.drawText(label, mx, my + cell * 0.08f, p)
-            }
+        val mv = move ?: return
+        val rect = boardRect
+        if (mv.length < 4 || rect.isEmpty) return
+        val cw = rect.width() / 8f
+        val ch = rect.height() / 8f
+        val (fc, fr) = sqToCell(mv.substring(0, 2))
+        val (tc, tr) = sqToCell(mv.substring(2, 4))
+
+        canvas.drawRect(
+            rect.left + fc * cw, rect.top + fr * ch,
+            rect.left + (fc + 1) * cw, rect.top + (fr + 1) * ch, pFrom
+        )
+        canvas.drawRect(
+            rect.left + tc * cw, rect.top + tr * ch,
+            rect.left + (tc + 1) * cw, rect.top + (tr + 1) * ch, pTo
+        )
+
+        val fx = rect.left + (fc + 0.5f) * cw
+        val fy = rect.top + (fr + 0.5f) * ch
+        val tx = rect.left + (tc + 0.5f) * cw
+        val ty = rect.top + (tr + 0.5f) * ch
+        val ang = atan2((ty - fy).toDouble(), (tx - fx).toDouble())
+        val head = cw * 0.36f
+        canvas.drawLine(
+            fx, fy,
+            tx - head * 0.7f * cos(ang).toFloat(),
+            ty - head * 0.7f * sin(ang).toFloat(),
+            pLine
+        )
+
+        val path = Path().apply {
+            moveTo(tx, ty)
+            lineTo(tx - head * cos(ang - 0.5).toFloat(), ty - head * sin(ang - 0.5).toFloat())
+            lineTo(tx - head * cos(ang + 0.5).toFloat(), ty - head * sin(ang + 0.5).toFloat())
+            close()
         }
-        // combo ve duoi cung: 1 = minh, 2 = doi thu, 3 = minh
-        l.combo.forEachIndexed { i, m -> arrow(m, Color.argb(190, 245, 245, 245), 8f, "${i + 1}") }
-        l.threats.forEach { arrow(it, Color.argb(215, 244, 67, 54), 11f) }
-        l.ours.forEach { arrow(it, Color.argb(200, 0, 188, 212), 9f) }
-        arrow(l.psych, Color.argb(210, 255, 193, 7), 11f)
-        arrow(l.best, Color.argb(230, 0, 230, 118), 18f)
+        canvas.drawPath(path, pHead)
     }
 }

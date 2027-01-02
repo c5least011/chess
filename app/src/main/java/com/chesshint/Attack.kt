@@ -3,10 +3,12 @@ package com.chesshint
 import com.chesshint.GameTracker.MoveResult
 import com.chesshint.GameTracker.State
 
-/** Trong cac nuoc gan manh nhat, chon nuoc ep doi thu nhat. */
+/** Lop "tinh cach" tren Stockfish: tan cong, nhung k duoc ho phong thu. */
 object Attack {
-    private const val MARGIN = 30 // toi da chap nhan thiet 0.3 tot
+    private const val MARGIN = 35 // thiet toi da 0.35 tot
     private val rules = GameTracker()
+
+    data class Choice(val move: String, val notes: String)
 
     private fun state(fen: String): State {
         val f = fen.split(" ")
@@ -17,54 +19,56 @@ object Attack {
         return State(board, f[1][0], f.getOrNull(2) ?: "-", ep?.let { '8' - it[1] } ?: -1, ep?.let { it[0] - 'a' } ?: -1)
     }
 
-    private fun play(s: State, uci: String): MoveResult? = rules.generateLegalMoves(s).firstOrNull {
-        "${'a' + it.fromC}${8 - it.fromR}${'a' + it.toC}${8 - it.toR}" == uci.take(4)
+    private fun uci(m: MoveResult) = "${'a' + m.fromC}${8 - m.fromR}${'a' + m.toC}${8 - m.toR}"
+    private fun value(c: Char) = when (c.lowercaseChar()) { 'p' -> 1; 'n', 'b' -> 3; 'r' -> 5; 'q' -> 9; else -> 0 }
+
+    private class Info(val risk: Int, val aggression: Int, val bait: String?, val checks: Boolean, val replies: Int)
+
+    private fun inspect(s: State, line: List<String>): Info? {
+        val m = rules.generateLegalMoves(s).firstOrNull { uci(it) == line[0].take(4) } ?: return null
+        val me = s.turn
+        val foe = m.state.turn
+        val replies = rules.generateLegalMoves(m.state)
+        val check = rules.isInCheck(m.state.board, foe)
+        val risk = ThreatFinder.find(m.state.toFen(), foe, 1).firstOrNull()?.score ?: 0
+        // moi nhu: doi thu thay an duoc, nhung an xong thi minh loi hon
+        val bait = replies.firstOrNull { r ->
+            val taken = value(m.state.board[r.toR][r.toC])
+            taken > 0 && uci(r) != line.getOrNull(1)?.take(4) &&
+                (ThreatFinder.find(r.state.toFen(), me, 1).firstOrNull()?.score ?: 0) > taken
+        }?.let { uci(it) }
+        val threat = ThreatFinder.find(m.state.toFen(), me, 1).firstOrNull()?.score ?: 0
+        var agg = minOf(threat, 12)
+        if (check) agg += 4
+        if (replies.size <= 2) agg += 5
+        if (value(s.board[m.toR][m.toC]) > 0) agg += 1
+        if (bait != null) agg += 3
+        return Info(risk, agg, bait, check, replies.size)
     }
 
-    private data class Force(val checks: Int, val takes: Int, val only: Int, val mate: Boolean)
-
-    private fun force(fen: String, line: List<String>): Force {
-        var s = state(fen)
-        var checks = 0
-        var takes = 0
-        var only = 0
-        var mate = false
-        for ((i, u) in line.take(5).withIndex()) {
-            val m = play(s, u) ?: break
-            if (i % 2 == 0) {
-                if (s.board[m.toR][m.toC] != '.') takes++
-                val replies = rules.generateLegalMoves(m.state)
-                if (rules.isInCheck(m.state.board, m.state.turn)) {
-                    checks++
-                    if (replies.isEmpty()) mate = true
-                }
-                if (replies.size == 1) only++
+    /** lines: (diem theo phe minh, pv), dong dau la nuoc manh nhat. */
+    fun pick(fen: String, lines: List<Pair<Int, List<String>>>): Choice? {
+        val top = lines.firstOrNull() ?: return null
+        val best = top.second.firstOrNull() ?: return null
+        val s = state(fen)
+        val base = inspect(s, top.second) ?: return Choice(best, "")
+        var move = best
+        var info: Info = base
+        // dang co chieu het thi danh theo engine
+        if (kotlin.math.abs(top.first) < 5000) {
+            for ((score, pv) in lines.drop(1)) {
+                val loss = top.first - score
+                if (pv.isEmpty() || loss > MARGIN) continue
+                val x = inspect(s, pv) ?: continue
+                if (x.risk > base.risk) continue // phong thu truoc
+                if (x.aggression > info.aggression) { info = x; move = pv[0] }
             }
-            s = m.state
         }
-        return Force(checks, takes, only, mate)
-    }
-
-    /** lines: (diem theo phe dang di, pv). */
-    fun pick(fen: String, lines: Collection<Pair<Int, List<String>>>, best: String): String {
-        val top = lines.firstOrNull { it.second.firstOrNull() == best }?.first ?: return best
-        // dang co chieu het / bi chieu het thi tin engine
-        if (kotlin.math.abs(top) > 5000) return best
-        fun aggression(l: List<String>) = force(fen, l).let { (if (it.mate) 100 else 0) + it.checks * 3 + it.only * 3 + it.takes }
-        return lines.filter { it.second.isNotEmpty() && top - it.first <= MARGIN }
-            .maxByOrNull { aggression(it.second) * 100 - (top - it.first) }
-            ?.second?.first() ?: best
-    }
-
-    fun describe(fen: String, line: List<String>): String {
-        if (line.isEmpty()) return ""
-        val f = force(fen, line)
         val notes = listOfNotNull(
-            if (f.mate) "chiếu hết" else null,
-            if (f.checks > 0) "${f.checks} lần chiếu" else null,
-            if (f.takes > 0) "${f.takes} lần ăn quân" else null,
-            if (f.only > 0) "đối thủ bị ép còn 1 nước (${f.only} lần)" else null
-        )
-        return if (notes.isEmpty()) "" else "Thế ép: " + notes.joinToString(", ")
+            if (info.checks) "chiếu" else null,
+            if (info.replies in 1..2) "ép đối thủ còn ${info.replies} nước" else null,
+            info.bait?.let { "bẫy: dụ ăn ${it.substring(2, 4)}" }
+        ).joinToString(", ")
+        return Choice(move, notes)
     }
 }
