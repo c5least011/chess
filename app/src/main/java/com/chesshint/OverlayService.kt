@@ -28,6 +28,10 @@ class OverlayService : Service() {
     private var lastBoardRect = RectF()
     private var lastRawSig = 0L
     private var pendingPlacement = ""
+    private val prefs by lazy { getSharedPreferences("cfg", MODE_PRIVATE) }
+    private val times = listOf(500, 1000, 2500, 5000, 10000, 20000)
+    private fun thinkMs() = prefs.getInt("ms", 2500)
+    private fun timeLabel(ms: Int) = if (ms < 1000) "0.5s" else if (ms == 2500) "2.5s" else "${ms / 1000}s"
     @Volatile private var generation = 0
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
@@ -143,6 +147,14 @@ class OverlayService : Service() {
             lastRawSig = 0L
             b.setBackgroundColor(if (autoRun) 0xFF2E7D32.toInt() else 0xFF555555.toInt())
             if (autoRun) setStatus("AUTO bật")
+        })
+        // bam de doi gioi han thoi gian, nho cho lan sau
+        row.addView(btn(timeLabel(thinkMs()), 0xFF00695C.toInt()) { b ->
+            val ms = times[(times.indexOf(thinkMs()) + 1) % times.size]
+            prefs.edit().putInt("ms", ms).apply()
+            b.text = timeLabel(ms)
+            lastRawSig = 0L
+            setStatus("Nghĩ tối đa ${timeLabel(ms)}")
         })
         row.addView(btn("RST", 0xFF6A1B9A.toInt()) {
             tracker.reset()
@@ -263,7 +275,7 @@ class OverlayService : Service() {
             val fen = if (force) track.state.toFen(turnOverride = side) else track.state.toFen()
             lastRawSig = 0L
             setStatus("Đang tính... [${track.mode}]")
-            engine.analyze(fen, 2500)
+            engine.analyze(fen, thinkMs())
         } finally {
             busy = false
         }
