@@ -39,19 +39,100 @@ class OverlayService : Service() {
     @Volatile private var myNote = ""
     private val shownPieces = LinkedHashMap<Char, Bitmap>()
 
-    private val arbiter = Arbiter { fen, h ->
-        if (fen.split(" ")[1] == side.toString()) {
-            arrowView.setMove(h.move)
-            val combo = h.line.joinToString(" → ") { it.take(2) + "-" + it.substring(2, 4) }
-            comment(listOf(ThreatFinder.status(fen, side) ?: "", myNote, "Combo: $combo"))
-        }
+    @Volatile private var shownHint: Hint? = null
+    @Volatile private var result: AnalysisResult? = null
+    @Volatile private var curFen = ""
+    @Volatile private var threats = emptyList<String>()
+    @Volatile private var ourThreats = emptyList<String>()
+    @Volatile private var quality = ""
+    @Volatile private var psychText = ""
+    private var reqId = 0L
+    private val contexts = java.util.concurrent.ConcurrentHashMap<Long, MoveContext>()
+
+    private val arbiter = Arbiter { _, h ->
+        shownHint = h
         lastRawSig = 0L
         setStatus("${h.source}: ${h.move} ${h.eval} [$lastMode]")
+        render()
+    }
+
+    private fun on(key: String) = prefs.getBoolean(key, key != "border" && key != "watch" && key != "aicmt")
+
+    /** Moi thu luon duoc tinh, toggle chi quyet dinh hien hay an. */
+    private fun render() = handler.post {
+        val myTurn = curFen.split(" ").getOrNull(1) == side.toString()
+        val h = shownHint?.takeIf { myTurn || on("watch") }
+        val res = result?.takeIf { it.fen == curFen }
+        val combo = h?.line.orEmpty()
+        val psych = res?.psychArrow?.let { arrowUci(it) }.orEmpty()
+        arrowView.show(Layers(
+            best = if (on("best")) h?.move.orEmpty() else "",
+            threats = if (on("threats")) threats else emptyList(),
+            ours = if (on("threats")) ourThreats else emptyList(),
+            psych = if (on("psych") && h != null) psych else "",
+            combo = if (on("combo")) combo else emptyList(),
+            border = on("border")
+        ))
+        comment(listOf(
+            ThreatFinder.status(curFen, side) ?: "",
+            if (on("analyze")) quality else "",
+            if (on("comment")) myNote else "",
+            if (on("psych") && h != null) psychText else "",
+            if (on("combo") && combo.isNotEmpty()) "Combo: " + combo.joinToString(" → ") { it.take(2) + "-" + it.substring(2, 4) } else ""
+        ))
+    }
+
+    private fun arrowUci(m: MoveArrow): String {
+        // MoveArrow theo toa do man hinh
+        val f = if (side == 'b') 7 - m.fromFile else m.fromFile
+        val t = if (side == 'b') 7 - m.toFile else m.toFile
+        val r1 = if (side == 'b') m.fromRank else 7 - m.fromRank
+        val r2 = if (side == 'b') m.toRank else 7 - m.toRank
+        return "${'a' + f}${r1 + 1}${'a' + t}${r2 + 1}"
+    }
+
+    private fun onResult(res: AnalysisResult) {
+        val ctx = contexts.remove(res.requestId)
+        val key = prefs.getString("key", "").orEmpty()
+        // cham nc cua minh vua di (ke ca khi bot da dap tiep)
+        if (ctx != null && res.isCleanMove) {
+            quality = "${res.quality.symbol} ${res.quality.label}"
+            thread {
+                myNote = CommentaryGenerator.buildWithOptionalAi(res, ctx, if (on("aicmt")) key else "")
+                render()
+            }
+        }
+        if (res.fen != curFen) return
+        result = res
+        psychText = ""
+        val sign = if (res.fen.split(" ")[1] == "b") -1 else 1
+        val eval = res.mateIn?.let { "#${it * sign}" } ?: String.format(java.util.Locale.US, "%+.1f", res.evalCp * sign / 100.0)
+        arbiter.local(res.fen, Hint("Local", res.bestMoveUci, eval, res.pvLine))
+        render()
+        if (key.isNotBlank() && on("psych") && res.fen.split(" ")[1] == side.toString()) thread {
+            val ai = CommentaryGenerator.predictOpponentPsychAi(res.fen, res.bestMoveUci, res.threatUci, res.psychCandidates, key)
+            if (ai != null && res.fen == curFen) { psychText = ai.second; render() }
+        }
+    }
+
+    private fun draggable(handle: View, window: View, lp: WindowManager.LayoutParams, upIsPlus: Boolean) {
+        var sx = 0f
+        var sy = 0f
+        handle.setOnTouchListener { _, e ->
+            if (e.action == MotionEvent.ACTION_MOVE) {
+                lp.x += (e.rawX - sx).toInt()
+                lp.y += (e.rawY - sy).toInt() * if (upIsPlus) -1 else 1
+                wm.updateViewLayout(window, lp)
+            }
+            sx = e.rawX
+            sy = e.rawY
+            true
+        }
     }
 
     private fun comment(lines: List<String>) = handler.post {
         commentTxt.text = lines.filter { it.isNotBlank() }.joinToString("\n")
-        commentTxt.visibility = if (prefs.getBoolean("comment", true) && commentTxt.text.isNotEmpty()) View.VISIBLE else View.GONE
+        commentTxt.visibility = if (commentTxt.text.isNotEmpty()) View.VISIBLE else View.GONE
     }
 
     /** Xoay man: toa do cu vo nghia, bo het ket qua dang chay. */
@@ -61,11 +142,19 @@ class OverlayService : Service() {
         lastBoardRect = RectF()
         lastRawSig = 0L
         arrowView.updateBoardRect(RectF())
-        arrowView.setMove(null)
-        arrowView.setThreats(emptyList(), emptyList())
+        clearView()
+    }
+
+    private fun clearView() {
+        curFen = ""
+        shownHint = null
+        threats = emptyList()
+        ourThreats = emptyList()
+        arrowView.show(Layers())
     }
 
     private fun resetPieces() {
+        quality = ""
         memory.clear()
         shownPieces.clear()
         myNote = ""
@@ -126,32 +215,25 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.BOTTOM or Gravity.START; x = 12; y = 90 }
-        // keo de doi cho
-        var sx = 0f
-        var sy = 0f
-        commentTxt.setOnTouchListener { v, e ->
-            if (e.action == MotionEvent.ACTION_MOVE) {
-                lp.x += (e.rawX - sx).toInt()
-                lp.y -= (e.rawY - sy).toInt()
-                wm.updateViewLayout(v, lp)
-            }
-            sx = e.rawX
-            sy = e.rawY
-            true
-        }
+        draggable(commentTxt, commentTxt, lp, true)
         wm.addView(commentTxt, lp)
     }
 
     /** Nuoc cua minh vua di -> 1 cau binh luan. */
-    private fun noteMyMove(old: Array<CharArray>, now: Array<CharArray>, fen: String) {
+    private fun myMove(old: Array<CharArray>, now: Array<CharArray>, fen: String): MoveContext? {
         val mine = { c: Char -> c != '.' && c.isUpperCase() == (side == 'w') }
         val cells = (0 until 64).toList()
         val gone = cells.filter { mine(old[it / 8][it % 8]) && !mine(now[it / 8][it % 8]) }
         val came = cells.filter { mine(now[it / 8][it % 8]) && old[it / 8][it % 8] != now[it / 8][it % 8] }
-        val from = gone.firstOrNull { old[it / 8][it % 8].lowercaseChar() == 'k' } ?: gone.firstOrNull() ?: return
-        val to = came.firstOrNull { now[it / 8][it % 8].lowercaseChar() == 'k' } ?: came.firstOrNull() ?: return
+        val from = gone.firstOrNull { old[it / 8][it % 8].lowercaseChar() == 'k' } ?: gone.firstOrNull() ?: return null
+        val to = came.firstOrNull { now[it / 8][it % 8].lowercaseChar() == 'k' } ?: came.firstOrNull() ?: return null
         fun sq(i: Int) = "${'a' + i % 8}${8 - i / 8}"
-        myNote = MoveFacts.describe(fen, sq(from) + sq(to), old[from / 8][from % 8], old[to / 8][to % 8])
+        val piece = old[from / 8][from % 8]
+        return MoveContext(
+            lastMoveUci = sq(from) + sq(to), movedPiece = piece, capturedPiece = old[to / 8][to % 8],
+            isCastle = piece.lowercaseChar() == 'k' && kotlin.math.abs(from % 8 - to % 8) == 2,
+            isPromotion = now[to / 8][to % 8] != piece, fen = fen
+        )
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -174,7 +256,7 @@ class OverlayService : Service() {
                 setStatus("Lỗi tải ONNX model")
                 return@thread
             }
-            engine = StockfishEngine(this) { fen, h -> arbiter.local(fen, h) }
+            engine = StockfishEngine(this) { res -> onResult(res) }
             setStatus("Sẵn sàng (AUTO / GO)")
 
             while (alive) {
@@ -235,7 +317,7 @@ class OverlayService : Service() {
         row.addView(btn("W", 0xFF1565C0.toInt()) { b ->
             side = if (side == 'w') 'b' else 'w'
             arrowView.flipped = (side == 'b')
-            arrowView.setMove(null)
+            clearView()
             tracker.reset()
             resetPieces()
             lastRawSig = 0L
@@ -252,9 +334,9 @@ class OverlayService : Service() {
         row.addView(btn("RST", 0xFF6A1B9A.toInt()) {
             tracker.reset()
             resetPieces()
-            arrowView.setThreats(emptyList(), emptyList())
+            clearView()
             comment(emptyList())
-            arrowView.setMove(null)
+            clearView()
             lastBoardRect = RectF()
             lastRawSig = 0L
             setStatus("Đã reset ván")
@@ -277,6 +359,24 @@ class OverlayService : Service() {
         }
         bar.addView(row)
         bar.addView(row2)
+        val toggles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        var line = LinearLayout(this)
+        listOf("best" to "Gợi ý", "threats" to "Đe dọa", "psych" to "Tâm lí", "combo" to "Combo", "analyze" to "Analyze",
+            "comment" to "Bình luận", "aicmt" to "AI cmt", "border" to "Khung bàn", "watch" to "Quan sát"
+        ).forEachIndexed { i, (key, label) ->
+            if (i % 3 == 0) { line = LinearLayout(this); toggles.addView(line) }
+            fun tint(v: Boolean) = if (v) 0xFF2E7D32.toInt() else 0xFF555555.toInt()
+            line.addView(btn(label, tint(on(key))) { b ->
+                val v = !on(key)
+                prefs.edit().putBoolean(key, v).apply()
+                b.setBackgroundColor(tint(v))
+                render()
+            })
+        }
+        row2.addView(btn("BẬT/TẮT", 0xFF37474F.toInt()) {
+            toggles.visibility = if (toggles.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        })
+        bar.addView(toggles)
         bar.addView(sheetView)
         bar.addView(statusTxt)
 
@@ -286,12 +386,15 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP or Gravity.END; x = 12; y = 90 }
+        ).apply { gravity = Gravity.TOP or Gravity.START; x = 12; y = 90 }
+        // keo bang dong trang thai "⠿"
+        statusTxt.setPadding(8, 14, 8, 14)
+        draggable(statusTxt, bar, lp, false)
         wm.addView(bar, lp)
     }
 
     private fun setStatus(msg: String) = handler.post {
-        statusTxt.text = msg
+        statusTxt.text = "⠿ $msg"
     }
 
     private fun captureClean(r: BoardRecognizer): Bitmap? {
@@ -365,7 +468,7 @@ class OverlayService : Service() {
             if (track.mode == "NEW_GAME") resetPieces()
             if (!memory.ready && tracker.placementOf(det.board) == tracker.placementOf(track.state.board)) learn(squares!!, det.board)
             val old = track.base ?: prevBoard
-            if (track.mode == "1-PLY" && old != null) noteMyMove(old, track.state.board, track.state.toFen())
+            val moved = if (track.mode == "1-PLY" && old != null) myMove(old, track.state.board, track.state.toFen()) else null
             prevBoard = track.state.board
             lastMode = track.mode
 
@@ -374,30 +477,31 @@ class OverlayService : Service() {
                 return
             }
 
-            val now = if (force) track.state.toFen(turnOverride = side) else track.state.toFen()
-            val other = if (side == 'w') 'b' else 'w'
-            if (prefs.getBoolean("threats", true)) {
-                arrowView.setThreats(ThreatFinder.find(now, other).map { it.uci }, ThreatFinder.find(now, side).map { it.uci })
-            } else arrowView.setThreats(emptyList(), emptyList())
-            val status = ThreatFinder.status(now, side)
-            if (status != null) comment(listOf(status, myNote))
-
-            if (!force && track.state.turn != side) {
-                // Opponent's turn in AUTO mode: clear arrow and wait for their move
-                arrowView.setMove(null)
-                lastRawSig = 0L
-                setStatus("Chờ đối thủ... [${track.mode}]")
-                comment(listOf(status ?: "", myNote))
-                return
-            }
-
             val fen = if (force) track.state.toFen(turnOverride = side) else track.state.toFen()
+            val other = if (side == 'w') 'b' else 'w'
+            if (fen != curFen) {
+                shownHint = null
+                psychText = ""
+                if (moved != null) { quality = ""; myNote = "" }
+            }
+            curFen = fen
+            threats = ThreatFinder.find(fen, other).map { it.uci }
+            ourThreats = ThreatFinder.find(fen, side).map { it.uci }
             lastRawSig = 0L
-            setStatus("Đang tính... [${track.mode}]")
-            val useApi = prefs.getBoolean("api", true)
+            val wantHint = fen.split(" ")[1] == side.toString() || on("watch")
+            setStatus(if (wantHint) "Đang tính... [${track.mode}]" else "Chờ đối thủ... [${track.mode}]")
+            val useApi = on("api") && wantHint
             arbiter.start(fen, useApi)
-            engine.analyze(fen, prefs.getInt("ms", 650))
+            val id = ++reqId
+            if (moved != null) contexts[id] = moved
+            engine.analyze(
+                id, fen, EngineConfig(prefs.getInt("elo", 20), prefs.getInt("ms", 650), true), side == 'b',
+                movedWasWhite = if (moved != null) side == 'w' else null,
+                movedPiece = moved?.movedPiece ?: '.', capturedPiece = moved?.capturedPiece ?: '.',
+                isCleanMove = moved != null
+            )
             if (useApi) thread { arbiter.api(fen, RemoteApi.fetch(fen, prefs.getInt("depth", 13))) }
+            render()
         } finally {
             busy = false
         }

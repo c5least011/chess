@@ -65,10 +65,20 @@ class MainActivity : Activity() {
             })
         }
         toggle("Ưu tiên Stockfish API", "api")
-        toggle("Mũi tên đe dọa", "threats")
-        toggle("Khung bình luận", "comment")
+        slider("Sức mạnh local", "elo", 20, 0, 20)
+        root.addView(android.widget.EditText(this).apply {
+            hint = "Gemini API key (cho AI cmt / tâm lí)"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(prefs.getString("key", ""))
+            setOnFocusChangeListener { _, _ -> prefs.edit().putString("key", text.toString().trim()).apply() }
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun afterTextChanged(s: android.text.Editable?) { prefs.edit().putString("key", s.toString().trim()).apply() }
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            })
+        })
         slider("Depth API", "depth", 13, 6, 15)
         slider("Thời gian local (ms)", "ms", 650, 200, 3000)
-        setContentView(root)
+        setContentView(android.widget.ScrollView(this).apply { addView(root) })
     }
 }
